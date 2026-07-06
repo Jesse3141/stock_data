@@ -55,15 +55,15 @@ Every adapter implements:
 
 ### Intermediate fact row (identical shape all markets)
 
-`market, entity_id, entity_name, fiscal_year, period_start, period_end, period_type (FY/HY/Q1–Q3), stmt (BS/IS/CF), concept (native tag), value, currency, consolidated (bool), accounting_standard, filing_date, is_amendment (bool), source_filing_id`
+`market, entity_id, entity_name, fiscal_year, period_start, period_end, period_type (FY/HY/Q1–Q3), stmt (BS/IS/CF), concept (native tag), value, currency, consolidated (bool), accounting_standard, filing_date, is_amendment (bool), mapped_via_anchor (bool, default false), source_filing_id`
 
-`period_start`/`period_end` together define the reporting duration; `accounting_standard` records the basis (K-IFRS, J-GAAP, IFRS, US-GAAP); `filing_date` and `is_amendment` drive amendment handling.
+`period_start`/`period_end` together define the reporting duration; balance-sheet facts are instant, so BS fact rows carry `period_start = null` and `period_end` = the balance date. `accounting_standard` records the basis (K-IFRS, J-GAAP, IFRS, US-GAAP); `filing_date` and `is_amendment` drive amendment handling.
 
 Q4 is not a period_type: fourth-quarter figures are absorbed into FY, per convention. Korea emits Q1/Q3 (quarterly) and HY; Japan emits HY; EU and US annual paths emit FY only.
 
 **Interim-period policy:** interim IS/CF rows are always cumulative from fiscal-year start (DART supplies both 3-month and YTD amounts; Korean interim cash-flow statements are cumulative-only). No stage stores discrete quarters — they are a query-layer derivation (Q3 discrete = Q3cum − HY, etc.). This mirrors Q4 being absorbed into FY: the FY row is full-year cumulative, and a discrete Q4 (FY − Q3cum) is likewise derived on demand.
 
-**Own-period only:** `extract_facts` emits only the report's own-period contexts; comparative prior-year contexts are dropped (analogue of secfsdstools `ReportPeriodRawFilter`). Canonical dedup rule: on a duplicate key, the latest `filing_date` wins.
+**Own-period only:** `extract_facts` emits only the report's own-period contexts; comparative prior-year contexts are dropped (analogue of secfsdstools `ReportPeriodRawFilter`). Canonical dedup rule: on a duplicate key, the latest `filing_date` wins — resolved per canonical row (the whole latest filing wins), not per fact, so an amended statement never mixes amended and original figures within one row.
 
 ### Per-market adapter notes (validated 2026-07-06)
 
@@ -81,7 +81,7 @@ One row per (entity, fiscal_year, period_type, consolidated). Columns:
 - **Cash flow:** OCF, ICF, FinancingCF, CapEx, DividendsPaid
 - **Meta:** currency, market, source_filing_id, coverage_score, period_start, period_end, accounting_standard, filing_date
 
-`SharesOutstanding` enables BVPS and other per-share screens (EPS_basic alone is insufficient). `fiscal_year` is normative: the calendar year containing the majority of the reporting period, stored alongside `period_start`/`period_end` and never the sole join key — this handles Japan's March year-ends and fiscal-year transitions.
+`SharesOutstanding` enables BVPS and other per-share screens (EPS_basic alone is insufficient). `fiscal_year` is normative and derived from the fiscal year's FULL span (not the interim period): the calendar year containing the majority of that full-year span. Interim rows inherit their parent fiscal year's `fiscal_year`, so a Q3cum − HY discrete-quarter join groups correctly rather than being split by mid-year edge cases. Tie-break for exact 50/50 splits (e.g. June-30 year-ends): the calendar year of `period_end`. Stored alongside `period_start`/`period_end` and never the sole join key — this handles Japan's March year-ends and fiscal-year transitions.
 
 Values stored in native currency; there is no FX column on the canonical row. A separate small FX parquet keyed (currency, date), built from ECB daily reference rates (free), lets the query layer convert on demand — period-end rate for balance-sheet items, period-average for income and cash-flow items. No silent conversion.
 
@@ -98,10 +98,11 @@ kifrs,    ifrs-full_RevenueFromContracts..., Revenue,         2,        +1
 edinet,   jppfs_cor:NetSales,                Revenue,         1,        +1
 esef,     ifrs-full:Revenue,                 Revenue,         1,        +1
 us_gaap,  RevenueFromContractWithCustomer..., Revenue,        1,        +1
-us_gaap,  PaymentsToAcquirePropertyPlant...,  CapEx,          1,        −1
+us_gaap,  PaymentsToAcquirePropertyPlant...,  CapEx,          1,        -1
 ```
 
 - Priority resolves synonymy: first concept present wins.
+- Fields that are sums of sibling concepts (e.g. CapEx = PP&E purchases + intangibles purchases; ShortTermDebt = current borrowings + current portion of LTD) are expressed in derivation rules, never encoded in the mapping CSV.
 - `weight` (+1/−1) normalizes sign conventions when a fact lands in its canonical field — CapEx is tagged as an outflow, and some filers tag costs negative.
 - Japan uses two mapping sets (jppfs for J-GAAP, jpigp for IFRS filers), selected by the filing's declared accounting standard.
 - US flows through the same mapping layer via the `us_gaap` set, seeded from the secfsdstools standardizer rules.
