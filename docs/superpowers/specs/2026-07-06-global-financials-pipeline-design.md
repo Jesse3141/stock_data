@@ -52,6 +52,8 @@ Every adapter implements:
 
 `market, entity_id, entity_name, fiscal_year, period_type (FY/HY/Q1–Q3), period_end, stmt (BS/IS/CF), concept (native tag), value, currency, consolidated (bool), source_filing_id`
 
+Q4 is not a period_type: fourth-quarter figures are absorbed into FY, per convention. Korea emits Q1/Q3 (quarterly) and HY; Japan emits HY; EU and US annual paths emit FY only.
+
 ### Per-market adapter notes (validated 2026-07-06)
 
 - **Korea:** OpenDartReader `finstate_all` (official `fnlttSinglAcntAll` endpoint). Rows carry `account_id` = IFRS taxonomy code — the canonical mapping key. Consolidated vs separate via explicit `CFS`/`OFS` parameter. Free API key, ~20k requests/day: 2000 companies × 5 yrs × quarterly ≈ 80k calls → multi-day backfill or multiple keys. dart-fss rejected (heavier, arelle dependency, no benefit for tabular bulk).
@@ -65,7 +67,7 @@ One row per (entity, fiscal_year, period_type, consolidated). Columns:
 
 - **Income:** Revenue, CostOfRevenue, GrossProfit, OperatingExpenses, OperatingIncome, NetIncome, EPS_basic
 - **Balance:** TotalAssets, CurrentAssets, Cash, Inventories, TotalLiabilities, CurrentLiabilities, LongTermDebt, ShortTermDebt, Equity
-- **Cash flow:** OCF, ICF, FCF_financing, CapEx, DividendsPaid
+- **Cash flow:** OCF, ICF, FinancingCF, CapEx, DividendsPaid
 - **Meta:** currency, fx_rate_eur, market, source_filing_id, coverage_score
 
 Values stored in native currency; `fx_rate_eur` (ECB reference rates, free) enables conversion at query time. No silent conversion.
@@ -105,7 +107,7 @@ data/globalfs/
   state/{market}_ingest.json     # ingested filing IDs, resume points
 ```
 
-Query via pandas/DuckDB directly on parquet — no DB server. Canonical table ≈ 150k rows (5000 entities × 5 yrs × ~6 periods) — single file.
+Query via pandas/DuckDB directly on parquet — no DB server. Canonical table ≈ 150k rows (5000 entities × 5 yrs × ~6 rows/yr, where ~6 = up to 4 period_types × consolidated/separate where both filed) — single file.
 
 **Entity registry:** `knowledge/global_companies.csv`, extending the existing `companies_info.csv` pattern:
 `global_id (market:local_id, e.g. kr:00126380, jp:E02144, eu:LEI, us:320193), market, local_id, name, ticker, sector_code, sector_scheme`.
