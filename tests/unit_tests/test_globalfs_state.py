@@ -54,6 +54,38 @@ def test_outcome_counts_for_coverage(tmp_path):
     assert counts == {"ok": 1, "empty": 1, "failed": 1}
 
 
+def test_corrupt_state_file_raises_with_path(tmp_path):
+    sp = tmp_path / "s.json"
+    sp.write_text("{not valid json")   # simulated crash mid-write / truncation
+    with pytest.raises(RuntimeError, match=r"s\.json"):
+        IngestState("kr", state_path=sp, failures_path=tmp_path / "f.jsonl")
+
+
+def test_daily_budget_resets_on_new_day(tmp_path, monkeypatch):
+    import datetime as real_dt
+
+    from src.globalfs import state as state_mod
+
+    st = IngestState("kr", state_path=tmp_path / "s.json", failures_path=tmp_path / "f.jsonl",
+                     daily_budget=2)
+    assert st.consume_budget()   # 1
+    assert st.consume_budget()   # 2
+    assert not st.consume_budget()  # exhausted for today
+
+    class _FakeDate(real_dt.date):
+        @classmethod
+        def today(cls):
+            return real_dt.date.today() + real_dt.timedelta(days=1)
+
+    class _FakeDT:
+        date = _FakeDate
+        datetime = real_dt.datetime
+
+    monkeypatch.setattr(state_mod, "_dt", _FakeDT)
+    assert st.consume_budget()                    # new day -> budget reset
+    assert st._data["budget"]["used"] == 1
+
+
 def test_reset_retriable_failures_requeues_only_non_quarantined(tmp_path):
     st = IngestState("kr", state_path=tmp_path / "s.json", failures_path=tmp_path / "f.jsonl")
     st.record("retriable", "failed", reason="fetch")          # 1 failure

@@ -8,13 +8,15 @@ State JSON (state/<market>_ingest.json):
 A request_key uniquely identifies a (entity, year, period, basis) request.
 - ok / empty  -> terminal, always skipped on resume.
 - failed      -> retriable until n>=QUARANTINE_AFTER, then quarantined (skipped).
-Failures are additionally appended to state/<market>_failures.jsonl for a
-retry command and the coverage report.
+Failures are additionally appended to state/<market>_failures.jsonl as an
+audit log only — it is never consumed programmatically; the retry command
+and the coverage report read the state JSON.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import json
+import os
 from pathlib import Path
 
 from src.globalfs.storage import state_path as _default_state_path
@@ -40,7 +42,14 @@ class IngestState:
         self.daily_budget = daily_budget
         self._data = {"attempts": {}, "budget": {"date": None, "used": 0}}
         if self._state_path.exists():
-            self._data = json.loads(self._state_path.read_text())
+            try:
+                self._data = json.loads(self._state_path.read_text())
+            except json.JSONDecodeError as e:
+                # Fail loudly: silently falling back to empty state would
+                # re-burn quota on already-ingested filings.
+                raise RuntimeError(
+                    f"corrupt ingest state file: {self._state_path}"
+                ) from e
             self._data.setdefault("attempts", {})
             self._data.setdefault("budget", {"date": None, "used": 0})
 
@@ -88,7 +97,9 @@ class IngestState:
 
     # --- daily budget (KR) ---
     def consume_budget(self) -> bool:
-        """Return True if a request is permitted today; decrement the budget."""
+        """Return True if a request is permitted today; decrement the budget.
+
+        Callers must call save() after consuming for budget durability."""
         if self.daily_budget is None:
             return True
         today = _dt.date.today().isoformat()
@@ -102,8 +113,12 @@ class IngestState:
 
     # --- persistence ---
     def save(self) -> None:
+        # Atomic write: a crash mid-write must never leave a truncated
+        # state file (that would brick resume for the whole market).
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        self._state_path.write_text(json.dumps(self._data, indent=2))
+        tmp = self._state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._data, indent=2))
+        os.replace(tmp, self._state_path)
 
     def _append_failure(self, key: str, reason: str | None) -> None:
         self._failures_path.parent.mkdir(parents=True, exist_ok=True)
