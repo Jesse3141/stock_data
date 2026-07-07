@@ -71,3 +71,24 @@ def load_mapping_table(taxonomy: str) -> pd.DataFrame:
         m["weight"] = m["weight"].astype(int)
         _cache[taxonomy] = m
     return _cache[taxonomy]
+
+
+def resolve_fields(facts: pd.DataFrame, taxonomy: str) -> dict[str, float]:
+    """Resolve one homogeneous fact group into {canonical_field: value}.
+
+    `facts` must already be a single (entity, fiscal_year, period_type,
+    consolidated) group AND a single filing (dedup happens upstream). For each
+    canonical_field, pick the present native concept with the lowest priority
+    number, then multiply by its weight. Absent fields -> NaN.
+    """
+    m = load_mapping_table(taxonomy)
+    present = dict(zip(facts["concept"], facts["value"]))
+    out: dict[str, float] = {f: np.nan for f in CANONICAL_FIELDS}
+    for field in CANONICAL_FIELDS:
+        rules = m[m["canonical_field"] == field].sort_values("priority")
+        for _, r in rules.iterrows():
+            concept = r["native_concept"]
+            if concept in present and pd.notna(present[concept]):
+                out[field] = float(present[concept]) * int(r["weight"])
+                break
+    return out
