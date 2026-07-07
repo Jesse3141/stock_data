@@ -7,6 +7,8 @@ allowed enum values, and validation. Nothing here imports any adapter or API.
 """
 from __future__ import annotations
 
+import re
+
 import pandas as pd
 
 # The 17 intermediate fact fields, in canonical order. Order is part of the
@@ -77,22 +79,36 @@ def coerce_fact_frame(df: pd.DataFrame) -> pd.DataFrame:
         try:
             df[c] = df[c].astype(_DTYPES[c])
         except (TypeError, ValueError):
-            # leave raw; validate_fact_frame will surface the real problem
+            # Leave the column raw. This is safe only because
+            # validate_fact_frame enforces the contract afterwards (numeric
+            # value dtype, ISO date format, enums) and will surface the real
+            # problem with a precise error instead of a generic cast failure.
             pass
     return df
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_COLUMNS = ("period_start", "period_end", "filing_date")
 
 
 def validate_fact_frame(df: pd.DataFrame) -> None:
     """Raise ValueError if df violates the fact-row contract. Returns None.
 
-    Checks: all columns present; period_type/stmt enums; value numeric;
-    BS-instant rows may have null period_start but every row needs period_end.
+    Checks: all columns present; value column has a numeric dtype and is not
+    entirely null; period_type/stmt enums; period_start/period_end/filing_date
+    non-null entries are zero-padded ISO dates (YYYY-MM-DD, so lexicographic
+    date comparison downstream is correct); BS-instant rows may have null
+    period_start but every row needs period_end.
     """
     missing = [c for c in FACT_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"fact frame missing columns: {missing}")
     if len(df) == 0:
         return
+    if not pd.api.types.is_numeric_dtype(df["value"]):
+        raise ValueError(
+            f"value column is not numeric (dtype={df['value'].dtype})"
+        )
     bad_pt = set(df["period_type"].dropna().unique()) - PERIOD_TYPES
     if bad_pt:
         raise ValueError(f"invalid period_type values: {sorted(bad_pt)}")
@@ -103,6 +119,14 @@ def validate_fact_frame(df: pd.DataFrame) -> None:
         raise ValueError("value column is entirely null")
     if df["period_end"].isna().any():
         raise ValueError("period_end must be non-null for every fact row")
+    for col in _ISO_DATE_COLUMNS:
+        non_null = df[col].dropna()
+        bad_dates = non_null[~non_null.astype(str).str.match(_ISO_DATE_RE)]
+        if len(bad_dates):
+            raise ValueError(
+                f"{col} contains non-ISO dates (need YYYY-MM-DD): "
+                f"{sorted(bad_dates.unique())[:5]}"
+            )
     # period_start may be null ONLY for BS rows (instant facts).
     bad_dur = df[(df["stmt"] != "BS") & (df["period_start"].isna())]
     if len(bad_dur):

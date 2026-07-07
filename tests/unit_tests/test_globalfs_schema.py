@@ -99,3 +99,27 @@ def test_fiscal_year_for_exact_split_tie_breaks_to_period_end_year():
     # June-30 year-end: 2023-07-01..2024-06-30 is an exact 6/6 MONTH tie
     # (majority is counted in calendar months, not days) -> year of period_end.
     assert fiscal_year_for("2023-07-01", "2024-06-30") == 2024
+
+
+def test_validate_rejects_non_numeric_value():
+    row = _valid_row()
+    row["value"] = "not_a_number"
+    with pytest.raises(ValueError, match="numeric"):
+        validate_fact_frame(coerce_fact_frame(pd.DataFrame([row])))
+
+
+def test_validate_rejects_non_iso_dates():
+    row = _valid_row()
+    row["filing_date"] = "2023-1-5"  # not zero-padded ISO
+    with pytest.raises(ValueError, match="filing_date"):
+        validate_fact_frame(coerce_fact_frame(pd.DataFrame([row])))
+
+
+def test_parquet_round_trip(tmp_path):
+    from src.globalfs.storage import read_parquet, write_parquet
+
+    df = coerce_fact_frame(pd.DataFrame([_valid_row()]))
+    path = write_parquet(df, tmp_path / "facts" / "round_trip.parquet")
+    back = read_parquet(path)
+    assert list(back.columns) == FACT_COLUMNS
+    assert len(back) == 1
