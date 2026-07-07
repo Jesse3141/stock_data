@@ -81,3 +81,47 @@ def test_resolve_fields_absent_field_is_nan():
     facts = _facts([_base("Revenues", 100.0)])
     resolved = mapping.resolve_fields(facts, "us_gaap")
     assert pd.isna(resolved["Inventories"])
+
+
+def test_derive_gross_profit_when_absent():
+    resolved = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    resolved["Revenue"] = 100.0
+    resolved["CostOfRevenue"] = 60.0
+    out = mapping.apply_derivations(resolved)
+    assert out["GrossProfit"] == 40.0
+
+
+def test_derive_does_not_overwrite_reported_gross_profit():
+    resolved = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    resolved["Revenue"] = 100.0
+    resolved["CostOfRevenue"] = 60.0
+    resolved["GrossProfit"] = 38.0  # reported directly (rounding/other)
+    out = mapping.apply_derivations(resolved)
+    assert out["GrossProfit"] == 38.0
+
+
+def test_derive_gross_profit_stays_null_for_bank_without_cost():
+    resolved = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    resolved["Revenue"] = 100.0  # no CostOfRevenue -> cannot derive
+    out = mapping.apply_derivations(resolved)
+    assert pd.isna(out["GrossProfit"])
+
+
+def test_sibling_sum_short_term_debt_overrides_single_pick():
+    # Filer reports BOTH ShortTermBorrowings (30) and LongTermDebtCurrent (20).
+    # Priority resolution alone would pick only LongTermDebtCurrent (prio 1);
+    # the sibling-sum derivation must produce 50 from the raw fact group.
+    facts = _facts([
+        _base("ShortTermBorrowings", 30.0, stmt="BS"),
+        _base("LongTermDebtCurrent", 20.0, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["ShortTermDebt"] == 50.0
+
+
+def test_sibling_sum_single_component_keeps_csv_pick():
+    facts = _facts([_base("ShortTermBorrowings", 30.0, stmt="BS")])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["ShortTermDebt"] == 30.0  # only one component -> CSV pick stands

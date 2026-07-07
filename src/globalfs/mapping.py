@@ -92,3 +92,102 @@ def resolve_fields(facts: pd.DataFrame, taxonomy: str) -> dict[str, float]:
                 out[field] = float(present[concept]) * int(r["weight"])
                 break
     return out
+
+
+class DerivationContext:
+    """Gives derivation rules read access to the group's NATIVE facts.
+
+    Priority resolution picks exactly ONE concept per canonical field, so
+    sibling sums (CapEx components, ShortTermDebt components) are impossible
+    from the resolved dict alone. Rules receive this context to look up any
+    native concept in the fact group. facts may be None (pure-arithmetic unit
+    paths) — ctx.native() then returns NaN and sum rules are no-ops.
+    """
+
+    def __init__(self, facts: pd.DataFrame | None = None, taxonomy: str | None = None):
+        self.taxonomy = taxonomy
+        self._values: dict[str, float] = {}
+        if facts is not None and len(facts):
+            self._values = {
+                c: float(v) for c, v in zip(facts["concept"], facts["value"])
+                if pd.notna(v)
+            }
+
+    def native(self, concept: str) -> float:
+        """Value of a native concept in this fact group, or NaN if absent."""
+        return self._values.get(concept, np.nan)
+
+
+# Ordered derivation rules (secfsdstools-standardizer style). Arithmetic rules
+# only fill their target when it is NaN and all inputs are present. Sibling-SUM
+# rules override the single-concept CSV pick when >= 2 components are present
+# natively (a lone component is already correctly picked by the CSV).
+# All sums live here, NEVER in the mapping CSV.
+def _derive_gross_profit(r: dict, ctx: DerivationContext) -> None:
+    if pd.isna(r["GrossProfit"]) and pd.notna(r["Revenue"]) and pd.notna(r["CostOfRevenue"]):
+        r["GrossProfit"] = r["Revenue"] - r["CostOfRevenue"]
+
+
+def _derive_operating_income(r: dict, ctx: DerivationContext) -> None:
+    if (pd.isna(r["OperatingIncome"]) and pd.notna(r["GrossProfit"])
+            and pd.notna(r["OperatingExpenses"])):
+        r["OperatingIncome"] = r["GrossProfit"] - r["OperatingExpenses"]
+
+
+# Per-taxonomy component lists for summed fields. Task 11 extends these when it
+# completes the mapping CSVs (kifrs/jppfs component names noted there).
+_SHORT_TERM_DEBT_COMPONENTS = {
+    "us_gaap": ["ShortTermBorrowings", "LongTermDebtCurrent"],
+    # Task 11 adds e.g.:
+    # "kifrs": ["ifrs-full_ShorttermBorrowings", "ifrs-full_CurrentPortionOfLongtermBorrowings"],
+    # "jppfs": ["jppfs_cor:ShortTermLoansPayable", "jppfs_cor:CurrentPortionOfLongTermLoansPayable"],
+}
+
+_CAPEX_COMPONENTS: dict[str, list[str]] = {
+    # Components are OUTFLOWS in source data; the sum is negated (sign=-1) to
+    # match the canonical CapEx convention, mirroring the CSV's weight -1 for
+    # single-concept picks. Task 11 fills per-taxonomy lists, e.g.:
+    # "us_gaap": ["PaymentsToAcquirePropertyPlantAndEquipment",
+    #             "PaymentsToAcquireIntangibleAssets"],
+}
+
+
+def _sum_components(r: dict, ctx: DerivationContext, field: str,
+                    registry: dict, sign: int = 1) -> None:
+    comps = registry.get(ctx.taxonomy or "", [])
+    present = [ctx.native(c) for c in comps if pd.notna(ctx.native(c))]
+    if len(present) >= 2:  # sum of siblings beats the single-concept CSV pick
+        r[field] = sign * float(sum(present))
+
+
+def _derive_short_term_debt(r: dict, ctx: DerivationContext) -> None:
+    _sum_components(r, ctx, "ShortTermDebt", _SHORT_TERM_DEBT_COMPONENTS)
+
+
+def _derive_capex(r: dict, ctx: DerivationContext) -> None:
+    _sum_components(r, ctx, "CapEx", _CAPEX_COMPONENTS, sign=-1)
+
+
+# Rules run top-to-bottom; order matters (sums before GrossProfit before
+# OperatingIncome, since later arithmetic may consume summed fields).
+DERIVATIONS = [
+    _derive_short_term_debt,
+    _derive_capex,
+    _derive_gross_profit,
+    _derive_operating_income,
+]
+
+
+def apply_derivations(resolved: dict[str, float],
+                      facts: pd.DataFrame | None = None,
+                      taxonomy: str | None = None) -> dict[str, float]:
+    """Run ordered derivation rules on a copy; return the filled dict.
+
+    facts/taxonomy give sibling-sum rules access to native concepts; both are
+    optional so pure-arithmetic callers stay valid.
+    """
+    r = dict(resolved)
+    ctx = DerivationContext(facts, taxonomy)
+    for rule in DERIVATIONS:
+        rule(r, ctx)
+    return r
