@@ -32,12 +32,31 @@ def test_period_average_rate_over_window(tmp_path):
     assert avg == pytest.approx((1.0561 + 1.0596) / 2)
 
 
-def test_convert_uses_period_end_for_bs_and_average_for_is(tmp_path):
+def test_convert_uses_period_end_for_bs(tmp_path):
     rp = fx._write(_rates(), tmp_path / "r.parquet")
     # 1,436,500,000 KRW of assets at 2023-09-30 -> EUR via period-end rate
     eur = fx.convert(1_436_500_000, "KRW", "EUR", stmt="BS",
                      period_end="2023-09-30", period_start=None, rates_path=rp)
     assert eur == pytest.approx(1_436_500_000 / 1436.5)
+
+
+def test_convert_uses_period_average_for_is(tmp_path):
+    rp = fx._write(_rates(), tmp_path / "r.parquet")
+    avg = (1.0561 + 1.0596) / 2  # differs from the period-end rate (1.0596)
+    got = fx.convert(1_000, "USD", "EUR", stmt="IS",
+                     period_end="2023-09-29", period_start="2023-09-28",
+                     rates_path=rp)
+    assert got == pytest.approx(1_000 / avg)
+    # Guard: must NOT be the period-end conversion.
+    assert abs(got - 1_000 / 1.0596) > 1e-6
+
+
+def test_convert_cross_rate_goes_via_eur(tmp_path):
+    rp = fx._write(_rates(), tmp_path / "r.parquet")
+    # KRW -> USD: amount / r_krw * r_usd (both quoted as units per EUR)
+    got = fx.convert(1_000_000, "KRW", "USD", stmt="BS",
+                     period_end="2023-09-29", period_start=None, rates_path=rp)
+    assert got == pytest.approx(1_000_000 / 1436.5 * 1.0596)
 
 
 def test_convert_raises_on_missing_currency(tmp_path):

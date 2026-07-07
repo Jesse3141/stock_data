@@ -10,6 +10,7 @@ explicit — nothing in the pipeline auto-converts stored native values.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
@@ -20,13 +21,18 @@ from src.globalfs.storage import fx_path
 def _write(df: pd.DataFrame, path: Path) -> Path:  # test/build helper
     path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(path, index=False)
+    _load_cached.cache_clear()  # a rewrite invalidates any memoized frame
     return path
+
+
+@lru_cache(maxsize=8)
+def _load_cached(path_str: str) -> pd.DataFrame:
+    return pd.read_parquet(path_str).sort_values("date")
 
 
 def _load(rates_path: Path | None) -> pd.DataFrame:
     path = rates_path or fx_path()
-    df = pd.read_parquet(path)
-    return df.sort_values("date")
+    return _load_cached(str(Path(path).resolve()))
 
 
 def period_end_rate(currency: str, date: str, rates_path: Path | None = None) -> float:
