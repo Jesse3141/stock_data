@@ -244,10 +244,22 @@ class EUAdapter(Adapter):
 
     @staticmethod
     def _newer(a, b) -> bool:
+        """True if filing `a` should replace `b` in the (LEI, period) dedup.
+
+        Fully deterministic chain (review fix 5): latest processed_time, then
+        language == 'en' (Filing.language is a real data attribute on
+        xbrl-filings-api 1.0 — verified via Filing.get_data_attributes()),
+        then highest filing_index — so a tie on processed_time where neither
+        (or both) sides are English no longer depends on encounter order.
+        """
         pa, pb = str(a.processed_time or ""), str(b.processed_time or "")
         if pa != pb:
             return pa > pb
-        return str(getattr(a, "language", "")) == "en"
+        ea = str(getattr(a, "language", "") or "") == "en"
+        eb = str(getattr(b, "language", "") or "") == "en"
+        if ea != eb:
+            return ea
+        return str(a.filing_index or "") > str(b.filing_index or "")
 
     def fetch(self, filing_ref):
         """Download one filing's xBRL-JSON -> (oim_dict, meta). Caches the JSON

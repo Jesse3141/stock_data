@@ -146,7 +146,6 @@ class KRAdapter(Adapter):
         quota is spent — the CLI stops cleanly and resumes tomorrow.
         """
         from src.globalfs.schema import fiscal_year_for
-        from src.globalfs.state import BudgetExhausted
         from src.globalfs import periods
 
         corp_code, year, period_type, consolidated = filing_ref

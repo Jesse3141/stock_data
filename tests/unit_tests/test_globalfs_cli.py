@@ -96,6 +96,44 @@ def test_cli_retry_requeues_failures(tmp_path, monkeypatch, capsys):
     assert not st2.should_skip("kr:1:2023:FY:CFS")
 
 
+def test_cli_retry_reset_empty_is_opt_in(tmp_path, monkeypatch, capsys):
+    # DISCRIMINATING (review fix 2): a plain retry must NOT reopen terminal
+    # 'empty' records; `retry --reset-empty` must; 'ok' records are never
+    # reset by either. Without this flag, an operator who ingested a year
+    # before all filings landed would lose the late periods forever.
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.state import IngestState
+    from src.globalfs.cli import main
+    st = IngestState("kr")
+    st.record("kr:1:2023:FY:CFS", "empty")
+    st.record("kr:2:2023:FY:CFS", "ok")
+    st.save()
+
+    main(["retry", "kr"])                          # plain retry
+    st2 = IngestState("kr")
+    assert st2.should_skip("kr:1:2023:FY:CFS")     # empty stays terminal
+    assert st2.should_skip("kr:2:2023:FY:CFS")
+
+    main(["retry", "kr", "--reset-empty"])         # operator-controlled reopen
+    out = capsys.readouterr().out
+    assert "empty" in out
+    st3 = IngestState("kr")
+    assert not st3.should_skip("kr:1:2023:FY:CFS")  # empty reopened
+    assert st3.should_skip("kr:2:2023:FY:CFS")      # ok never reset
+
+
+def test_build_adapter_missing_key_raises_friendly_systemexit(monkeypatch):
+    # Review fix 4: a bare KeyError traceback is operator-hostile; missing API
+    # keys must exit with a message naming the variable and the market.
+    from src.globalfs import cli
+    monkeypatch.delenv("DART_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="DART_API_KEY"):
+        cli._build_adapter("kr", state=None)
+    monkeypatch.delenv("EDINET_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="EDINET_API_KEY"):
+        cli._build_adapter("jp", state=None)
+
+
 def test_ingest_budget_exhausted_never_recorded_as_failed(tmp_path, monkeypatch):
     # DISCRIMINATING TEST (Task 7 BudgetExhausted contract): BudgetExhausted
     # subclasses RuntimeError, so the ingest loop's `except BudgetExhausted`

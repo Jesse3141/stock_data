@@ -49,7 +49,7 @@ globalfs-ingest-us:
 	$(PY) -m src.globalfs ingest us --years $(GFS_YEARS)
 
 globalfs-ingest-kr:
-	$(PY) -m src.globalfs ingest kr --years $(GFS_YEARS) --universe $(UNIVERSE)
+	$(PY) -m src.globalfs ingest kr --years $(GFS_YEARS) $(if $(UNIVERSE),--universe $(UNIVERSE),)
 
 globalfs-ingest-jp:
 	$(PY) -m src.globalfs ingest jp --years $(GFS_YEARS)

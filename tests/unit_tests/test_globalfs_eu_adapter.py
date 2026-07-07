@@ -259,6 +259,35 @@ def test_fixture_roundtrip():
     assert assets["value"].iloc[0] == 70000000000.0
 
 
+def test_newer_dedup_is_fully_deterministic():
+    # Review fix 5: _newer's docstring claims deterministic dedup, but a tie on
+    # processed_time where NEITHER side is English previously depended on
+    # encounter order. Chain: latest processed_time > language=='en' >
+    # filing_index (final tiebreak).
+    from types import SimpleNamespace as NS
+    from src.globalfs.adapters.eu import EUAdapter
+    newer = EUAdapter._newer
+
+    def f(processed, lang, idx):
+        return NS(processed_time=processed, language=lang, filing_index=idx)
+
+    # 1) later processed_time wins regardless of language/index
+    assert newer(f("2024-02-01", "de", "1"), f("2024-01-01", "en", "9"))
+    assert not newer(f("2024-01-01", "en", "9"), f("2024-02-01", "de", "1"))
+    # 2) processed tie -> English wins
+    assert newer(f("2024-01-01", "en", "1"), f("2024-01-01", "de", "9"))
+    assert not newer(f("2024-01-01", "de", "9"), f("2024-01-01", "en", "1"))
+    # 3) processed + language tie (both non-en) -> higher filing_index wins,
+    #    and the comparison is antisymmetric (order-independent dedup result)
+    a, b = f("2024-01-01", "de", "2"), f("2024-01-01", "fr", "1")
+    assert newer(a, b)
+    assert not newer(b, a)
+    # 4) both English tie -> still deterministic via filing_index
+    a, b = f("2024-01-01", "en", "2"), f("2024-01-01", "en", "1")
+    assert newer(a, b)
+    assert not newer(b, a)
+
+
 # SAP SE Legal Entity Identifier on filings.xbrl.org. If discovery returns no
 # filings, verify/update this LEI (it is the only hard-coded discovery key).
 _SAP_LEI = "529900D6BF99LW9R2E68"

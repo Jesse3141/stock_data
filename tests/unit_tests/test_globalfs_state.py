@@ -97,3 +97,20 @@ def test_reset_retriable_failures_requeues_only_non_quarantined(tmp_path):
     assert not st.should_skip("retriable")        # requeued for next ingest
     assert st.should_skip("quarantined")          # quarantine is sticky
     assert st.should_skip("done")                 # ok untouched
+
+
+def test_reset_empty_requeues_empty_only(tmp_path):
+    # Review fix: 'empty' is terminal, but an operator who ingested a year
+    # BEFORE all filings landed would otherwise lose those periods forever
+    # (retry only resets 'failed'). reset_empty reopens empty records — and
+    # ONLY empty records — for a later re-run.
+    st = IngestState("kr", state_path=tmp_path / "s.json", failures_path=tmp_path / "f.jsonl")
+    st.record("unfiled", "empty")
+    st.record("done", "ok")
+    st.record("broken", "failed", reason="fetch")
+    n = st.reset_empty()
+    assert n == 1
+    assert not st.should_skip("unfiled")          # reopened for re-attempt
+    assert st.should_skip("done")                 # ok never reset
+    assert not st.should_skip("broken")           # failed untouched (still n=1)
+    assert st.outcome_counts().get("failed") == 1

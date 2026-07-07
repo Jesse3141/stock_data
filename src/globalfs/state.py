@@ -95,6 +95,19 @@ class IngestState:
             del self._data["attempts"][k]
         return len(retriable)
 
+    def reset_empty(self) -> int:
+        """Drop 'empty' attempts so the next ingest re-tries them (the
+        `retry --reset-empty` CLI flag). 'empty' is terminal by design (DART
+        013 = never filed), but an operator who ingested a year BEFORE all
+        filings landed would otherwise lose the late periods forever. This is
+        operator-controlled — no date heuristics. 'ok' records and failure
+        counts are untouched. Returns the number of keys requeued."""
+        empty = [k for k, a in self._data["attempts"].items()
+                 if a["outcome"] == "empty"]
+        for k in empty:
+            del self._data["attempts"][k]
+        return len(empty)
+
     # --- daily budget (KR) ---
     def consume_budget(self) -> bool:
         """Return True if a request is permitted today; decrement the budget.

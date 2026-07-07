@@ -5,6 +5,7 @@ construction here means no adapter or stage hand-rolls a path.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -43,8 +44,15 @@ def failures_path(market: str) -> Path:
 
 
 def write_parquet(df: pd.DataFrame, path: Path) -> Path:
+    # Atomic write (same pattern as IngestState.save): _append_facts does
+    # read -> concat -> write to the SAME path, so a hard kill mid-write must
+    # never corrupt the accumulated file — a corrupt parquet would make every
+    # subsequent filing's read_parquet raise, recording 'failed' outcomes that
+    # march toward quarantine while the year's data is already gone.
     path.parent.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(path, engine="pyarrow", index=False)
+    tmp = path.with_suffix(".tmp")
+    df.to_parquet(tmp, engine="pyarrow", index=False)
+    os.replace(tmp, path)
     return path
 
 

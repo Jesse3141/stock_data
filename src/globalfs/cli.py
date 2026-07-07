@@ -97,16 +97,24 @@ def _append_facts(market: str, facts) -> None:
         write_parquet(g, path)
 
 
+def _require_env(var: str, market: str) -> str:
+    """A missing API key is an operator error, not a bug: exit with a message
+    naming the variable and market instead of a raw KeyError traceback."""
+    import os
+    val = os.environ.get(var)
+    if not val:
+        raise SystemExit(f"set {var} environment variable for {market} ingest")
+    return val
+
+
 def _build_adapter(market: str, state):
     """state: the run's shared IngestState — KR consumes its budget via it."""
-    import os
-
     if market == "kr":
         from src.globalfs.adapters.kr import KRAdapter
-        return KRAdapter(os.environ["DART_API_KEY"], state=state)
+        return KRAdapter(_require_env("DART_API_KEY", "kr"), state=state)
     if market == "jp":
         from src.globalfs.adapters.jp import JPAdapter
-        return JPAdapter(os.environ["EDINET_API_KEY"])
+        return JPAdapter(_require_env("EDINET_API_KEY", "jp"))
     if market == "eu":
         from src.globalfs.adapters.eu import EUAdapter
         return EUAdapter()
@@ -146,6 +154,9 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("coverage")
     pr = sub.add_parser("retry")
     pr.add_argument("market")
+    pr.add_argument("--reset-empty", action="store_true",
+                    help="also reopen terminal 'empty' records (use after "
+                         "ingesting a year before all filings had landed)")
 
     args = p.parse_args(argv)
     if args.cmd == "ingest":
@@ -160,10 +171,14 @@ def main(argv: list[str] | None = None) -> None:
         print(rep.to_string(index=False))
     elif args.cmd == "retry":
         # Requeue only non-quarantined failures; quarantined keys stay skipped.
+        # --reset-empty additionally reopens terminal 'empty' records (operator
+        # judgement call: the year was ingested before all filings landed).
         from src.globalfs.state import IngestState
         st = IngestState(args.market)
         n = st.reset_retriable_failures()
+        n_empty = st.reset_empty() if args.reset_empty else 0
         st.save()
-        print(f"requeued {n} retriable failure(s) for {args.market}; "
+        extra = f" and {n_empty} empty record(s)" if args.reset_empty else ""
+        print(f"requeued {n} retriable failure(s){extra} for {args.market}; "
               f"re-run `ingest {args.market}` to replay "
               f"({len(st.quarantined_keys())} quarantined keys untouched)")
