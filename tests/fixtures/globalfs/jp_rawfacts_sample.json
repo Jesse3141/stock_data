@@ -1,0 +1,8 @@
+[
+ {"concept": "jppfs_cor:NetSales", "value": 45095325000000.0,
+  "context_start": "2023-04-01", "context_end": "2024-03-31",
+  "stmt": "IS", "unit": "JPY"},
+ {"concept": "jppfs_cor:Assets", "value": 90114296000000.0,
+  "context_start": null, "context_end": "2024-03-31",
+  "stmt": "BS", "unit": "JPY"}
+]

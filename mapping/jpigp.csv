@@ -1,0 +1,5 @@
+taxonomy,native_concept,canonical_field,priority,weight
+jpigp,jpigp_cor:RevenueIFRS,Revenue,1,1
+jpigp,jpigp_cor:AssetsIFRS,TotalAssets,1,1
+jpigp,jpigp_cor:EquityIFRS,Equity,1,1
+jpigp,jpigp_cor:LiabilitiesIFRS,TotalLiabilities,1,1

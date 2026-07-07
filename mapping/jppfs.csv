@@ -1,0 +1,6 @@
+taxonomy,native_concept,canonical_field,priority,weight
+jppfs,jppfs_cor:NetSales,Revenue,1,1
+jppfs,jppfs_cor:Assets,TotalAssets,1,1
+jppfs,jppfs_cor:NetAssets,Equity,1,1
+jppfs,jppfs_cor:Liabilities,TotalLiabilities,1,1
+jppfs,jppfs_cor:OperatingIncome,OperatingIncome,1,1
