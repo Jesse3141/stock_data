@@ -15,3 +15,6 @@ dist/
 
 # Local pipeline data
 data/
+
+# OpenDartReader writes its corp-code cache to CWD
+docs_cache/

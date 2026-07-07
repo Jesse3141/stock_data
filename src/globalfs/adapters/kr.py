@@ -11,13 +11,14 @@ names; the coverage report breaks out "unmapped because non-standard account_id"
 """
 from __future__ import annotations
 
+import math
 import time
 
 import pandas as pd
 
 from src.globalfs.adapters.base import Adapter
-from src.globalfs.schema import coerce_fact_frame, validate_fact_frame
-from src.globalfs.state import IngestState
+from src.globalfs.schema import coerce_fact_frame, empty_fact_frame, validate_fact_frame
+from src.globalfs.state import BudgetExhausted, IngestState
 
 # DART report codes. Q2 half-year uses the HY(반기) code 11012; no separate Q2.
 REPRT_CODE = {"FY": "11011", "HY": "11012", "Q1": "11013", "Q3": "11014"}
@@ -33,7 +34,14 @@ _KR_REQUEST_SPACING_S = 0.0  # DART is quota-limited, not spacing-limited
 
 
 def _won(amount: str | float | None) -> float | None:
-    """Parse a DART amount ('1,234,000' raw won, may be '', '-') to float."""
+    """Parse a DART amount ('1,234,000' raw won, may be '', '-') to float.
+
+    NaN (rows arriving via DataFrame.to_dict('records') carry float NaN for
+    missing amounts) is treated as missing — NaN != anything, so a plain
+    membership check would let it through and emit a NaN fact.
+    """
+    if isinstance(amount, float) and math.isnan(amount):
+        return None
     if amount in (None, "", "-"):
         return None
     if isinstance(amount, (int, float)):
@@ -53,7 +61,12 @@ def finstate_rows_to_facts(rows, *, corp_code, entity_name, fiscal_year,
     plain-IS rows; otherwise they are dropped.
     """
     rows = list(rows)
-    has_is = any(r.get("sj_div") == "IS" for r in rows)
+    # Count only PARSEABLE IS rows: an IS section whose amounts are all blank
+    # must not suppress the CIS fallback (the income data would be lost).
+    has_is = any(
+        r.get("sj_div") == "IS" and _won(r.get("thstrm_amount")) is not None
+        for r in rows
+    )
     recs = []
     for r in rows:
         if r.get("sj_div") == "CIS" and has_is:
@@ -76,6 +89,11 @@ def finstate_rows_to_facts(rows, *, corp_code, entity_name, fiscal_year,
             "filing_date": filing_date, "is_amendment": is_amendment,
             "mapped_via_anchor": False, "source_filing_id": source_filing_id,
         })
+    if not recs:
+        # Legitimate thin/blank payload: return the empty schema frame rather
+        # than raising (validate would reject a column-less empty DataFrame,
+        # and a deterministic raise would quarantine the filing after retries).
+        return empty_fact_frame()
     facts = coerce_fact_frame(pd.DataFrame(recs))
     validate_fact_frame(facts)
     return facts
@@ -85,9 +103,14 @@ class KRAdapter(Adapter):
     market = "kr"
 
     def __init__(self, api_key: str, state: IngestState | None = None,
-                 daily_budget: int = 18000):
-        import OpenDartReader
-        self.dart = OpenDartReader(api_key)
+                 daily_budget: int = 18000, dart=None):
+        # `dart` is a DI seam for unit tests (budget-exhaustion paths need a
+        # KRAdapter without network or the OpenDartReader import). The import
+        # stays lazy so fixture-driven tests never require the package.
+        if dart is None:
+            import OpenDartReader
+            dart = OpenDartReader(api_key)
+        self.dart = dart
         # SINGLE shared state instance. The CLI constructs IngestState (with
         # the daily budget) and passes it in, so budget consumption and
         # outcome records persist through the SAME save() call. If the adapter
@@ -117,7 +140,12 @@ class KRAdapter(Adapter):
         """
         corp_code, year, period_type, consolidated = filing_ref
         if not self.state.consume_budget():
-            raise RuntimeError("daily DART budget exhausted; resume tomorrow")
+            # Task 7 contract: MUST be BudgetExhausted, not a generic error —
+            # the ingest loop catches it specifically to stop cleanly; a plain
+            # RuntimeError would fall to the generic failure handler, record
+            # 'failed', and quarantine the unprocessed tail within three
+            # budget-limited days.
+            raise BudgetExhausted("daily DART budget exhausted; resume tomorrow")
         fs_div = "CFS" if consolidated else "OFS"
         if _KR_REQUEST_SPACING_S:
             time.sleep(_KR_REQUEST_SPACING_S)

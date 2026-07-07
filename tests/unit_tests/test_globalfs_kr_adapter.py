@@ -89,6 +89,66 @@ def test_cis_rows_become_is_when_is_absent():
     assert facts["stmt"].iloc[0] == "IS"
 
 
+def test_budget_exhausted_raises_budget_exhausted(tmp_path):
+    # C1: fetch on a spent budget must raise BudgetExhausted (Task 7 contract),
+    # NOT a plain RuntimeError — the ingest loop catches BudgetExhausted
+    # specifically to stop cleanly; anything else falls to the generic failure
+    # handler, records 'failed', and would quarantine the unprocessed tail.
+    from src.globalfs.adapters.kr import KRAdapter
+    from src.globalfs.state import BudgetExhausted, IngestState
+
+    state = IngestState(
+        "kr", state_path=tmp_path / "kr_ingest.json",
+        failures_path=tmp_path / "kr_failures.jsonl", daily_budget=0,
+    )
+    ad = KRAdapter("dummy-key", state=state, dart=object())
+    with pytest.raises(BudgetExhausted):
+        ad.fetch(("00126380", 2023, "FY", True))
+
+
+def test_nan_amount_produces_no_fact_row():
+    # I1: rows arriving via DataFrame.to_dict("records") carry float NaN for
+    # missing amounts; NaN must be treated like ''/None, not emitted as a fact.
+    rows = [
+        {"sj_div": "IS", "account_id": "ifrs-full_Revenue", "account_nm": "수익",
+         "thstrm_amount": float("nan"), "currency": "KRW"},
+        {"sj_div": "IS", "account_id": "ifrs-full_CostOfSales", "account_nm": "매출원가",
+         "thstrm_amount": "50", "currency": "KRW"},
+    ]
+    facts = finstate_rows_to_facts(rows, **_meta())
+    assert set(facts["concept"]) == {"ifrs-full_CostOfSales"}
+
+
+def test_all_blank_rows_return_empty_frame():
+    # I2: a payload whose amounts are all blank must return an EMPTY FactFrame
+    # (full schema), not raise — raising would record 'failed' and quarantine
+    # legitimate thin filings after three retries.
+    rows = [
+        {"sj_div": "IS", "account_id": "ifrs-full_Revenue", "account_nm": "수익",
+         "thstrm_amount": "-", "currency": "KRW"},
+        {"sj_div": "BS", "account_id": "ifrs-full_Assets", "account_nm": "자산총계",
+         "thstrm_amount": "", "currency": "KRW"},
+    ]
+    facts = finstate_rows_to_facts(rows, **_meta())
+    assert list(facts.columns) == FACT_COLUMNS
+    assert len(facts) == 0
+
+
+def test_blank_is_section_does_not_suppress_cis_fallback():
+    # I2 edge: IS rows exist but carry no parseable amounts -> the CIS
+    # fallback must still fire (has_is counts parseable IS rows only).
+    rows = [
+        {"sj_div": "IS", "account_id": "ifrs-full_Revenue", "account_nm": "수익",
+         "thstrm_amount": "-", "currency": "KRW"},
+        {"sj_div": "CIS", "account_id": "ifrs-full_Revenue", "account_nm": "수익",
+         "thstrm_amount": "100", "currency": "KRW"},
+    ]
+    facts = finstate_rows_to_facts(rows, **_meta())
+    assert len(facts) == 1
+    assert facts["stmt"].iloc[0] == "IS"
+    assert facts["value"].iloc[0] == 100.0
+
+
 @pytest.mark.live
 def test_kr_live_single_filing():
     import os
