@@ -194,3 +194,109 @@ def test_fixture_roundtrip():
     # f2 (dimensional) and f4 (prior-year) dropped; Revenue + Assets survive.
     assert len(facts) == 2
     assert set(facts["concept"]) == {"ifrs-full:Revenue", "ifrs-full:Assets"}
+
+
+# SAP SE Legal Entity Identifier on filings.xbrl.org. If discovery returns no
+# filings, verify/update this LEI (it is the only hard-coded discovery key).
+_SAP_LEI = "529900D6BF99LW9R2E68"
+
+
+@pytest.mark.live
+def test_eu_live_discovery_extraction_and_anchoring_probe(tmp_path):
+    """Spec 'verify early' check for EU (run manually — needs network).
+
+    Discovers one SAP annual (ESEF) filing via xbrl-filings-api, downloads its
+    xBRL-JSON (OIM), runs the extractor, and asserts (a) >=1 default-context
+    primary-statement fact is extracted. It then PROBES open item (b): whether
+    the per-filing xBRL-JSON exposes any anchoring linkbase data (extension->
+    core). This is assert-or-WARN: the finding is printed, not asserted, because
+    the whole point is answering the spec's question. filings.xbrl.org serves
+    OIM facts only (concept/entity/period/unit dimensions); anchoring linkbases
+    live in the taxonomy package, NOT the xBRL-JSON facts, so `_anchor` is
+    expected to be ABSENT here — which is exactly the graceful-degradation path
+    documented in eu.py (mapped_via_anchor stays all-False, coverage drops for
+    extension-heavy filers, not fatal). If a future API/package change surfaces
+    anchoring, this test prints it so Task 12c can wire it in.
+
+    Uses the installed xbrl_filings_api surface (verified, not guessed):
+      get_filings(filters={Entity.IDENTIFIER: <LEI>}, sort='-attributes.processed',
+                  limit=N, flags=GET_ENTITY) -> FilingSet of Filing objects;
+      Filing.reporting_date (period end), Filing.download('json', to_dir=...)
+      writing to Filing.json_download_path.
+    Deselected by the `live` marker (pytest.ini `-m "not live"`) by default.
+    """
+    from collections import Counter
+
+    import xbrl_filings_api as xf
+    from xbrl_filings_api.entity import Entity
+    from xbrl_filings_api.scope_flag import ScopeFlag
+
+    # (discovery) latest-processed SAP filings; dedup by picking the newest.
+    fs = xf.get_filings(
+        filters={Entity.IDENTIFIER: _SAP_LEI},
+        sort="-attributes.processed", limit=5, flags=ScopeFlag.GET_ENTITY,
+    )
+    filings = list(fs)
+    assert filings, f"no filings discovered for SAP LEI {_SAP_LEI} (verify LEI)"
+    filing = filings[0]
+    assert filing.reporting_date is not None, "filing has no reporting_date"
+
+    # (download) fetch the OIM xBRL-JSON to a temp dir.
+    filing.download("json", to_dir=str(tmp_path))
+    assert filing.json_download_path, "json download path not set after download"
+    oim = json.loads(Path(filing.json_download_path).read_text(encoding="utf-8"))
+    assert "facts" in oim and oim["facts"], "downloaded OIM has no facts"
+
+    # (own-period derivation) anchor to the filing's reporting date: own_instant
+    # is that date; own_duration is the LONGEST default-context duration ending
+    # on it (the full fiscal year, not an interim slice).
+    rd = filing.reporting_date.isoformat()
+    default_periods = [
+        f["dimensions"].get("period", "")
+        for f in oim["facts"].values()
+        if isinstance(f.get("dimensions"), dict)
+        and set(f["dimensions"]).issubset(
+            {"concept", "entity", "period", "unit", "language"})
+    ]
+    durations_at_rd = [p for p in default_periods
+                       if "/" in p and p.split("/")[1] == rd]
+    assert durations_at_rd, f"no default-context duration ends at {rd}"
+    own_duration = min(durations_at_rd, key=lambda p: p.split("/")[0])
+    own_instant = rd
+
+    facts = xbrl_json_to_facts(
+        oim, entity_id=_SAP_LEI,
+        entity_name=(filing.entity.name if filing.entity else "SAP SE"),
+        fiscal_year=filing.reporting_date.year, filing_date=rd,
+        source_filing_id=f"eu:{filing.filing_index}",
+        is_amendment=False, own_duration=own_duration, own_instant=own_instant,
+    )
+
+    # (a) >=1 default-context primary-statement (core IFRS) fact extracted.
+    validate_fact_frame(facts)
+    core = facts[facts["concept"].astype(str).str.startswith("ifrs-full:")]
+    assert len(core) >= 1, "no core ifrs-full: facts extracted"
+
+    # (b) anchoring exposure probe (assert-or-warn): does any raw fact carry an
+    # `_anchor` (or any non-standard dimension key hinting at anchoring)?
+    anchored_raw = [k for k, f in oim["facts"].items()
+                    if isinstance(f, dict) and "_anchor" in f]
+    dim_keys = Counter()
+    for f in oim["facts"].values():
+        if isinstance(f.get("dimensions"), dict):
+            dim_keys.update(f["dimensions"].keys())
+    print(f"\n[EU anchoring probe] filing={filing.filing_index} "
+          f"reporting_date={rd} facts_extracted={len(facts)} "
+          f"core_facts={len(core)}")
+    print(f"[EU anchoring probe] xBRL-JSON facts carrying '_anchor': "
+          f"{len(anchored_raw)}")
+    print(f"[EU anchoring probe] observed dimension keys: {dict(dim_keys)}")
+    if not anchored_raw:
+        print("[EU anchoring probe] FINDING: filings.xbrl.org xBRL-JSON does "
+              "NOT expose anchoring in facts -> anchoring degrades gracefully "
+              "(mapped_via_anchor all-False), per spec. Task 12c: anchoring "
+              "would require parsing the taxonomy package linkbases, not the "
+              "OIM facts.")
+    else:
+        print(f"[EU anchoring probe] FINDING: {len(anchored_raw)} anchored "
+              "facts present -> Task 12c can wire anchoring promotion live.")
