@@ -87,3 +87,15 @@ def test_cis_rows_become_is_when_is_absent():
     facts = finstate_rows_to_facts(rows, **_meta())
     assert len(facts) == 1
     assert facts["stmt"].iloc[0] == "IS"
+
+
+@pytest.mark.live
+def test_kr_live_single_filing():
+    import os
+    from src.globalfs.adapters.kr import KRAdapter
+    ad = KRAdapter(os.environ["DART_API_KEY"])
+    df = ad.fetch(("00126380", 2023, "FY", True))  # Samsung FY2023 consolidated
+    assert df is not None and len(df) > 0
+    # VERIFY EARLY: amounts are raw won -> Assets should be ~4.2e14, not e11.
+    assets = df[df["account_id"] == "ifrs-full_Assets"]["thstrm_amount"].iloc[0]
+    assert float(str(assets).replace(",", "")) > 1e14
