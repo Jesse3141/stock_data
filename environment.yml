@@ -13,3 +13,4 @@ dependencies:
       - notebook
       - pytest>=8
       - OpenDartReader>=0.2.2
+      - edinet-tools==0.7.1
