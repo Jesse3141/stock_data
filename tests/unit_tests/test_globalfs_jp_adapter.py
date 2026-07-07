@@ -1,4 +1,5 @@
 """Unit tests for the JP edinet-tools adapter (fixture-driven)."""
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -6,6 +7,8 @@ import pytest
 
 from src.globalfs.adapters.jp import raw_facts_to_facts, select_taxonomy
 from src.globalfs.schema import FACT_COLUMNS, validate_fact_frame
+
+FIX = Path(__file__).parent.parent / "fixtures" / "globalfs" / "jp_rawfacts_sample.json"
 
 
 def _raw_facts():
@@ -67,6 +70,84 @@ def test_raw_facts_to_facts_empty_when_all_comparatives_filtered():
     )
     assert list(facts.columns) == FACT_COLUMNS
     assert len(facts) == 0
+
+
+def _meta():
+    return dict(entity_id="E02144", entity_name="TOYOTA MOTOR CORP",
+                fiscal_year=2023, period_type="FY", accounting_standard="J-GAAP",
+                consolidated=True, filing_date="2024-06-21",
+                source_filing_id="jp:S100XXXX", is_amendment=False,
+                own_period_start="2023-04-01", own_period_end="2024-03-31")
+
+
+def test_none_value_fact_dropped_not_crash():
+    # I1: a nil-valued XBRL fact (routine in EDINET filings) must be dropped,
+    # not TypeError-abort the whole filing's extraction (which would record
+    # the filing 'failed' and burn retries toward quarantine).
+    rows = [
+        {"concept": "jppfs_cor:NetSales", "value": None,
+         "context_start": "2023-04-01", "context_end": "2024-03-31",
+         "stmt": "IS", "unit": "JPY"},
+        {"concept": "jppfs_cor:Assets", "value": 90114296000000.0,
+         "context_start": None, "context_end": "2024-03-31",
+         "stmt": "BS", "unit": "JPY"},
+    ]
+    facts = raw_facts_to_facts(rows, **_meta())
+    assert set(facts["concept"]) == {"jppfs_cor:Assets"}
+
+
+def test_nan_value_fact_dropped():
+    # I1: NaN leaks past validate_fact_frame (it only rejects ALL-null value
+    # columns) and would persist into parquet; must be dropped like None.
+    rows = [
+        {"concept": "jppfs_cor:NetSales", "value": float("nan"),
+         "context_start": "2023-04-01", "context_end": "2024-03-31",
+         "stmt": "IS", "unit": "JPY"},
+        {"concept": "jppfs_cor:Assets", "value": 90114296000000.0,
+         "context_start": None, "context_end": "2024-03-31",
+         "stmt": "BS", "unit": "JPY"},
+    ]
+    facts = raw_facts_to_facts(rows, **_meta())
+    assert set(facts["concept"]) == {"jppfs_cor:Assets"}
+    assert not facts["value"].isna().any()
+
+
+def test_numeric_string_value_parses():
+    # I1: edinet-tools Fact.value is str|float — numeric strings must parse.
+    rows = [
+        {"concept": "jppfs_cor:NetSales", "value": "45095325000000.0",
+         "context_start": "2023-04-01", "context_end": "2024-03-31",
+         "stmt": "IS", "unit": "JPY"},
+    ]
+    facts = raw_facts_to_facts(rows, **_meta())
+    assert len(facts) == 1
+    assert facts["value"].iloc[0] == 45095325000000.0
+
+
+def test_missing_concept_fact_skipped():
+    # M1: a fact without a "concept" key must be skipped, not KeyError-abort
+    # the extraction.
+    rows = [
+        {"value": 123.0,
+         "context_start": "2023-04-01", "context_end": "2024-03-31",
+         "stmt": "IS", "unit": "JPY"},
+        {"concept": "jppfs_cor:Assets", "value": 90114296000000.0,
+         "context_start": None, "context_end": "2024-03-31",
+         "stmt": "BS", "unit": "JPY"},
+    ]
+    facts = raw_facts_to_facts(rows, **_meta())
+    assert set(facts["concept"]) == {"jppfs_cor:Assets"}
+
+
+def test_fixture_roundtrip():
+    # M2: keep the seed fixture honest (Task 13 replaces it with a real
+    # recorded Toyota payload) — load it and run the full extraction path.
+    raw = json.loads(FIX.read_text(encoding="utf-8"))
+    facts = raw_facts_to_facts(raw, **_meta())
+    assert list(facts.columns) == FACT_COLUMNS
+    validate_fact_frame(facts)
+    assert len(facts) == 2
+    assert set(facts["concept"]) == {"jppfs_cor:NetSales", "jppfs_cor:Assets"}
 
 
 @pytest.mark.live

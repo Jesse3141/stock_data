@@ -8,6 +8,7 @@ Taxonomy: jppfs (J-GAAP) vs jpigp (IFRS), chosen by declared standard.
 """
 from __future__ import annotations
 
+import math
 import time
 
 import pandas as pd
@@ -16,6 +17,27 @@ from src.globalfs.adapters.base import Adapter
 from src.globalfs.schema import coerce_fact_frame, empty_fact_frame, validate_fact_frame
 
 _JP_REQUEST_SPACING_S = 4.0  # 3-5 s spacing per spec
+
+
+def _value(v) -> float | None:
+    """Parse a raw fact value (edinet-tools Fact.value is str | float) to
+    float, or None if missing/unparseable.
+
+    None and NaN must both be treated as missing: float(None) raises TypeError
+    (one nil-valued XBRL fact — routine in EDINET filings — would abort the
+    whole filing's extraction), and NaN leaks past validate_fact_frame (which
+    only rejects ALL-null value columns) into parquet. Mirrors KR's _won().
+    """
+    if v is None:
+        return None
+    if isinstance(v, float) and math.isnan(v):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).strip())
+    except ValueError:
+        return None
 
 
 def select_taxonomy(accounting_standard: str) -> str:
@@ -37,6 +59,12 @@ def raw_facts_to_facts(raw_facts, *, entity_id, entity_name, fiscal_year,
         stmt = f.get("stmt")
         if stmt not in {"BS", "IS", "CF"}:
             continue
+        concept = f.get("concept")
+        if concept is None:
+            continue  # M1: no concept -> skip fact, don't abort extraction
+        value = _value(f.get("value"))
+        if value is None:
+            continue  # I1: nil/NaN/unparseable value -> drop fact, continue
         cs, ce = f.get("context_start"), f.get("context_end")
         if stmt == "BS":
             if ce != own_period_end:
@@ -50,7 +78,7 @@ def raw_facts_to_facts(raw_facts, *, entity_id, entity_name, fiscal_year,
             "market": "jp", "entity_id": entity_id, "entity_name": entity_name,
             "fiscal_year": fiscal_year, "period_type": period_type,
             "period_start": ps, "period_end": own_period_end, "stmt": stmt,
-            "concept": f["concept"], "value": float(f["value"]),
+            "concept": concept, "value": value,
             "currency": f.get("unit", "JPY"), "consolidated": consolidated,
             "accounting_standard": accounting_standard, "filing_date": filing_date,
             "is_amendment": is_amendment, "mapped_via_anchor": False,
