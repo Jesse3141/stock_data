@@ -11,3 +11,4 @@ dependencies:
       - pandas>=2.2
       - pyarrow>=16
       - notebook
+      - pytest>=8

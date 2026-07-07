@@ -1,0 +1,1 @@
+"""Per-market ingestion adapters."""

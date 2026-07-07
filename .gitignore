@@ -12,3 +12,6 @@ small_data/dld/
 *.egg-info/
 build/
 dist/
+
+# Local pipeline data
+data/
