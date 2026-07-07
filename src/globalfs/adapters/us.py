@@ -7,6 +7,8 @@ stays in the existing secfsdstools workflow, out of the canonical layer per spec
 """
 from __future__ import annotations
 
+import calendar
+
 import pandas as pd
 
 from src.globalfs.adapters.base import Adapter
@@ -29,11 +31,18 @@ def _fy_period_start(ddate_iso: str | None) -> str | None:
     secfsdstools joined data does not carry an explicit period_start for every
     row; FY duration facts span ~1 year. period_end (ddate) is authoritative;
     period_start is derived for duration (IS/CF) rows only.
+
+    The day is clamped to the target month's length so a Feb-29 period_end in a
+    leap year yields a VALID prior-year date (2024-02-29 -> 2023-02-28, not the
+    nonexistent 2023-02-29, which would pass format-only validation but crash
+    date.fromisoformat downstream in the FX layer).
     """
     if ddate_iso is None:
         return None
-    y, m, d = ddate_iso.split("-")
-    return f"{int(y) - 1}-{m}-{d}"
+    y, m, d = (int(x) for x in ddate_iso.split("-"))
+    y -= 1
+    d = min(d, calendar.monthrange(y, m)[1])
+    return f"{y:04d}-{m:02d}-{d:02d}"
 
 
 def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
@@ -72,7 +81,8 @@ def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
     out["consolidated"] = df["coreg"].fillna("") == ""   # main coreg == consolidated
     out["accounting_standard"] = "US-GAAP"
     out["filing_date"] = df["filed"].map(_iso)
-    out["is_amendment"] = df["form"].astype(str).str.contains("/A", na=False)
+    # literal "/A" suffix match (10-K/A amendments), not a regex pattern
+    out["is_amendment"] = df["form"].astype(str).str.contains("/A", na=False, regex=False)
     out["mapped_via_anchor"] = False
     out["source_filing_id"] = "us:" + df["adsh"].astype(str)
 
@@ -84,7 +94,7 @@ def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
 class USAdapter(Adapter):
     market = "us"
 
-    def list_filings(self, period_range):
+    def list_filings(self, period_range, universe=None):
         raise NotImplementedError("US bridge reads local secfsdstools cache; see extract_facts_for_cik")
 
     def fetch(self, filing_ref):
@@ -122,7 +132,16 @@ def _normalize_joined(joined) -> pd.DataFrame:
     sub = joined.get_sub_copy() if hasattr(joined, "get_sub_copy") else joined.sub_df.copy()
 
     sub_cols = ["adsh", "cik", "name", "form", "fy", "fp", "filed"]
-    df = pre_num.merge(sub[sub_cols], on="adsh", how="left")
+    # Fail LOUD on secfsdstools schema drift: if pre_num ever grows one of the
+    # sub-level columns, a default merge would silently suffix both sides and
+    # joined_to_facts would break on missing plain names downstream.
+    overlap = (set(pre_num.columns) & set(sub_cols)) - {"adsh"}
+    if overlap:
+        raise ValueError(
+            f"secfsdstools schema drift: pre_num already carries {sorted(overlap)}; "
+            "update _normalize_joined"
+        )
+    df = pre_num.merge(sub[sub_cols], on="adsh", how="left", validate="many_to_one")
 
     # joined_to_facts keys off 'report' as the statement code; secfsdstools names
     # that column 'stmt' and uses 'report' for a numeric grouping. Remap.
