@@ -12,3 +12,4 @@ dependencies:
       - pyarrow>=16
       - notebook
       - pytest>=8
+      - OpenDartReader>=0.2.2
