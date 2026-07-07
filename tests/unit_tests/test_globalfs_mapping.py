@@ -199,3 +199,48 @@ def test_sign_violations_flags_wrong_signs_both_directions():
     assert "Revenue" in viol
     assert "CapEx" not in viol
     assert "DividendsPaid" in viol
+
+
+def test_map_facts_all_null_filing_date_does_not_crash():
+    rows = [_base("Revenues", 100.0), _base("Assets", 500.0, stmt="BS")]
+    for r in rows:
+        r["filing_date"] = None
+    canon = mapping.map_facts_to_canonical(_facts(rows))
+    assert len(canon) == 1
+    assert canon.iloc[0]["Revenue"] == 100.0
+    assert pd.isna(canon.iloc[0]["filing_date"])
+
+
+def test_duplicate_concept_first_wins_and_warns():
+    facts = _facts([_base("Revenues", 100.0), _base("Revenues", 777.0)])
+    with pytest.warns(UserWarning):
+        resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["Revenue"] == 100.0
+
+
+def test_duplicate_concept_same_value_no_warning():
+    import warnings as _warnings
+    facts = _facts([_base("Revenues", 100.0), _base("Revenues", 100.0)])
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("error", UserWarning)  # any UserWarning -> fail
+        resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["Revenue"] == 100.0
+
+
+def test_map_facts_empty_frame_returns_empty_canonical():
+    from src.globalfs.schema import empty_fact_frame
+    canon = mapping.map_facts_to_canonical(empty_fact_frame())
+    assert len(canon) == 0
+    assert list(canon.columns) == mapping._canonical_columns()
+
+
+def test_taxonomy_for_group_selection():
+    def g(market, std):
+        return pd.DataFrame([{"market": market, "accounting_standard": std}])
+
+    assert mapping._taxonomy_for_group(g("jp", "IFRS")) == "jpigp"
+    assert mapping._taxonomy_for_group(g("jp", "J-GAAP")) == "jppfs"
+    assert mapping._taxonomy_for_group(g("us", "US-GAAP")) == "us_gaap"
+    assert mapping._taxonomy_for_group(g("kr", "K-IFRS")) == "kifrs"
+    assert mapping._taxonomy_for_group(g("eu", "IFRS")) == "esef"
+    assert mapping._taxonomy_for_group(g("eu", "SOMETHING-ELSE")) == "esef"

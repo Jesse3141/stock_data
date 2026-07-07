@@ -13,6 +13,7 @@ arithmetic live ONLY in DERIVATIONS below, never in the CSV.
 """
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -73,6 +74,35 @@ def load_mapping_table(taxonomy: str) -> pd.DataFrame:
     return _cache[taxonomy]
 
 
+def _concept_values(facts: pd.DataFrame, warn: bool = True) -> dict[str, float]:
+    """First-wins map of native concept -> non-null value for one filing group.
+
+    A concept repeating within the group keeps its FIRST value deterministically.
+    If a duplicate carries a DIFFERENT value, a UserWarning is emitted once for
+    the group (same-value repeats are silently deduped). `warn=False` suppresses
+    the warning for secondary consumers of the same group (DerivationContext),
+    so the pipeline warns once per group, not once per consumer.
+    """
+    values: dict[str, float] = {}
+    conflicts: set[str] = set()
+    for c, v in zip(facts["concept"], facts["value"]):
+        if pd.isna(v):
+            continue
+        fv = float(v)
+        if c in values:
+            if values[c] != fv:
+                conflicts.add(c)
+            continue
+        values[c] = fv
+    if warn and conflicts:
+        warnings.warn(
+            "duplicate native concept(s) with conflicting values in one filing "
+            f"group (first value kept): {sorted(conflicts)}",
+            UserWarning,
+        )
+    return values
+
+
 def resolve_fields(facts: pd.DataFrame, taxonomy: str) -> dict[str, float]:
     """Resolve one homogeneous fact group into {canonical_field: value}.
 
@@ -82,14 +112,14 @@ def resolve_fields(facts: pd.DataFrame, taxonomy: str) -> dict[str, float]:
     number, then multiply by its weight. Absent fields -> NaN.
     """
     m = load_mapping_table(taxonomy)
-    present = dict(zip(facts["concept"], facts["value"]))
+    present = _concept_values(facts)
     out: dict[str, float] = {f: np.nan for f in CANONICAL_FIELDS}
     for field in CANONICAL_FIELDS:
         rules = m[m["canonical_field"] == field].sort_values("priority")
         for _, r in rules.iterrows():
             concept = r["native_concept"]
-            if concept in present and pd.notna(present[concept]):
-                out[field] = float(present[concept]) * int(r["weight"])
+            if concept in present:
+                out[field] = present[concept] * int(r["weight"])
                 break
     return out
 
@@ -108,10 +138,9 @@ class DerivationContext:
         self.taxonomy = taxonomy
         self._values: dict[str, float] = {}
         if facts is not None and len(facts):
-            self._values = {
-                c: float(v) for c, v in zip(facts["concept"], facts["value"])
-                if pd.notna(v)
-            }
+            # warn=False: resolve_fields already warned for this same group in
+            # the pipeline; duplicate policy (first-wins) is identical.
+            self._values = _concept_values(facts, warn=False)
 
     def native(self, concept: str) -> float:
         """Value of a native concept in this fact group, or NaN if absent."""
@@ -230,11 +259,14 @@ def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
 
     rows = []
     for key, g in facts.groupby(_KEY, dropna=False):
-        # per-row dedup: keep only the single latest filing for this canonical
-        # key. Tie-break when two filings share a filing_date: highest
-        # source_filing_id wins — deterministic, and still never mixes filings.
-        latest = g["filing_date"].max()
-        g = g[g["filing_date"] == latest]
+        # whole-FILING dedup: keep only the single latest filing for this
+        # canonical key. Tie-break when two filings share a filing_date:
+        # highest source_filing_id wins — deterministic, never mixes filings.
+        # Null filing_dates sort lowest (fillna("")); an all-null group keeps
+        # all its rows instead of crashing on an empty equality filter.
+        fd = g["filing_date"].fillna("")
+        latest = fd.max()
+        g = g[fd == latest]
         winner = g["source_filing_id"].max()
         g = g[g["source_filing_id"] == winner]
         taxonomy = _taxonomy_for_group(g)
@@ -244,7 +276,7 @@ def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
         for c in _META_CARRY:
             row[c] = g[c].iloc[0]
         row["source_filing_id"] = winner
-        row["filing_date"] = latest
+        row["filing_date"] = latest if latest else None  # "" sentinel -> null
         row["period_start"] = g["period_start"].dropna().min()
         row["period_end"] = g["period_end"].max()
         row["coverage_score"] = coverage_score(resolved)
