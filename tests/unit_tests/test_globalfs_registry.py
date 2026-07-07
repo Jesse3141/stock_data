@@ -28,6 +28,32 @@ def test_append_entities_dedups_on_global_id(tmp_path):
     assert len(out) == 1
 
 
+def test_append_entities_dedups_within_single_df(tmp_path):
+    path = tmp_path / "global_companies.csv"
+    df = pd.DataFrame([
+        {"global_id": "kr:1", "market": "kr", "local_id": "1", "name": "First",
+         "ticker": "", "sector_code": "", "sector_scheme": ""},
+        {"global_id": "kr:1", "market": "kr", "local_id": "1", "name": "Second",
+         "ticker": "", "sector_code": "", "sector_scheme": ""},
+    ])
+    registry.append_entities(df, path=path)
+    out = pd.read_csv(path, dtype=str)
+    assert len(out) == 1
+    assert out.loc[0, "name"] == "First"  # first wins
+
+
+def test_append_entities_writes_nan_as_empty(tmp_path):
+    # NaN/None cells must round-trip as empty, never literal "nan"/"None".
+    path = tmp_path / "global_companies.csv"
+    df = pd.DataFrame([{"global_id": "kr:1", "market": "kr", "local_id": "1",
+                        "name": "A", "ticker": None, "sector_code": float("nan"),
+                        "sector_scheme": ""}])
+    registry.append_entities(df, path=path)
+    out = pd.read_csv(path, dtype=str, keep_default_na=False)
+    assert out.loc[0, "ticker"] == ""
+    assert out.loc[0, "sector_code"] == ""
+
+
 def test_load_universe_filters_by_id_list(tmp_path):
     path = tmp_path / "global_companies.csv"
     df = pd.DataFrame([

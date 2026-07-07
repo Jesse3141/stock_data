@@ -28,9 +28,14 @@ def make_global_id(market: str, local_id) -> str:
 # is bound at import time and cannot be redirected by tests monkeypatching
 # `registry.DEFAULT_PATH` — the Task 12c list_filings test relies on this.
 def append_entities(df: pd.DataFrame, path: Path | None = None) -> Path:
-    """Append rows to the registry CSV, deduped on global_id (first wins)."""
+    """Append rows to the registry CSV, deduped on global_id (first wins).
+
+    Append-only: existing rows always win over incoming rows with the same
+    global_id; to refresh registry data (renamed issuers, back-filled
+    sector_codes), delete the CSV and rebuild it from scratch.
+    """
     path = path or DEFAULT_PATH
-    df = df[REGISTRY_COLUMNS].astype(str)
+    df = df[REGISTRY_COLUMNS].fillna("").astype(str)
     if path.exists():
         existing = pd.read_csv(path, dtype=str)
         df = pd.concat([existing, df], ignore_index=True)
@@ -46,6 +51,8 @@ def load_registry(path: Path | None = None) -> pd.DataFrame:
 
 def load_universe(global_ids: list[str],
                   registry_path: Path | None = None) -> pd.DataFrame:
+    """Registry rows for the given ids, in registry order (not requested-id
+    order); ids absent from the registry are omitted."""
     reg = load_registry(registry_path)
     return reg[reg["global_id"].isin(global_ids)].reset_index(drop=True)
 
