@@ -139,6 +139,21 @@ def test_missing_concept_fact_skipped():
     assert set(facts["concept"]) == {"jppfs_cor:Assets"}
 
 
+def test_value_non_finite_dropped():
+    # Review-backlog hardening (Task 9 review): a string 'NaN'/'inf' parses to a
+    # non-finite float that leaks past validate_fact_frame (it only rejects
+    # ALL-null value columns) into parquet. _value must return None for both
+    # non-finite floats AND non-finite numeric strings, mirroring eu.py._value.
+    from src.globalfs.adapters.jp import _value
+    assert _value("NaN") is None
+    assert _value("inf") is None
+    assert _value("-inf") is None
+    assert _value(float("inf")) is None
+    assert _value(float("-inf")) is None
+    # a finite numeric string still parses
+    assert _value("42.0") == 42.0
+
+
 def test_fixture_roundtrip():
     # M2: keep the seed fixture honest (Task 13 replaces it with a real
     # recorded Toyota payload) — load it and run the full extraction path.

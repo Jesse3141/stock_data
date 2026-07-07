@@ -149,6 +149,46 @@ def test_blank_is_section_does_not_suppress_cis_fallback():
     assert facts["value"].iloc[0] == 100.0
 
 
+def test_kr_list_filings_expands_registry_grid(tmp_path, monkeypatch):
+    # list_filings = universe kr entities x years x {FY,HY,Q1,Q3} x {CFS,OFS}.
+    import src.globalfs.registry as registry
+    reg_path = tmp_path / "reg.csv"
+    registry.append_entities(pd.DataFrame([
+        {"global_id": "kr:00126380", "market": "kr", "local_id": "00126380",
+         "name": "Samsung", "ticker": "", "sector_code": "", "sector_scheme": ""},
+        {"global_id": "us:320193", "market": "us", "local_id": "320193",
+         "name": "Apple", "ticker": "", "sector_code": "", "sector_scheme": ""},
+    ]), path=reg_path)
+    monkeypatch.setattr(registry, "DEFAULT_PATH", reg_path)
+
+    from src.globalfs.adapters.kr import KRAdapter
+    ad = KRAdapter.__new__(KRAdapter)   # skip __init__: no API key needed here
+    refs = list(ad.list_filings((2022, 2023)))
+    # 1 kr entity x 2 years x 4 period types x 2 bases = 16; us entity excluded
+    assert len(refs) == 16
+    assert ("00126380", 2022, "FY", True) in refs
+    assert all(ref[0] == "00126380" for ref in refs)
+
+
+def test_kr_adapter_uses_the_cli_shared_state(monkeypatch, tmp_path):
+    # Guards the two-instance budget bug: the adapter must adopt the state
+    # object the CLI passes in, never build a private one (a private instance
+    # is never saved -> same-day resume restarts the quota counter and
+    # post-quota errors burn retries toward quarantine).
+    import sys
+    import types
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    monkeypatch.setitem(sys.modules, "OpenDartReader",
+                        lambda api_key: types.SimpleNamespace())  # no network
+    from src.globalfs.state import IngestState
+    from src.globalfs.adapters.kr import KRAdapter
+    st = IngestState("kr", daily_budget=2)
+    ad = KRAdapter("dummy-key", state=st)
+    assert ad.state is st
+    assert st.consume_budget() and st.consume_budget()
+    assert not ad.state.consume_budget()   # same counter, now exhausted
+
+
 @pytest.mark.live
 def test_kr_live_single_filing():
     import os

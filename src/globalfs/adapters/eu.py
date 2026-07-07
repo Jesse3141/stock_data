@@ -189,19 +189,125 @@ def _classify_stmt(concept: str) -> str:
 class EUAdapter(Adapter):
     market = "eu"
 
-    def list_filings(self, period_range):
-        """Query xbrl-filings-api for FY filings in [start,end] for the universe
-        (by LEI). Deduplicate multiple records per (LEI, period) — language
-        versions / resubmissions — choosing the latest processed English filing.
-        STUB here — Task 12c REPLACES this with the full implementation."""
-        raise NotImplementedError("implemented in Task 12c")
+    def list_filings(self, period_range, universe: str | None = None):
+        """Yield xbrl-filings-api Filing objects for FY reports of universe
+        LEIs, deduplicated to ONE record per (LEI, period_end).
+
+        filings.xbrl.org has multiple records per (LEI, period): language
+        versions and resubmissions (spec 'verify early'). Dedup rule: keep the
+        record with the LATEST processed/added timestamp; among equals prefer
+        language == 'en'. Deterministic, and the canonical layer's
+        latest-filing_date dedup provides a second safety net.
+        """
+        import xbrl_filings_api as xf
+        from xbrl_filings_api import Filing, ScopeFlag
+        from src.globalfs import registry
+
+        reg = (registry.load_universe_file(universe) if universe
+               else registry.load_registry())
+        eu = reg[reg["market"] == "eu"]
+        leis = set(eu["local_id"])
+        self._names = dict(zip(eu["local_id"], eu["name"]))
+
+        start, end = period_range
+        best: dict[tuple, object] = {}
+        # Query by period year; the API supports filtering on last_end_date.
+        # KNOWN LIMITATION: only the four QUARTER-END dates are queried. The
+        # rare filer with a non-quarter-end fiscal year end (e.g. 52/53-week
+        # retail calendars, 01-31 year ends) is SILENTLY MISSED here — no
+        # request key is ever generated, so it shows up in the coverage report
+        # only as a registry entity with zero attempted/canonical rows.
+        # Document this in the coverage-report interpretation; widen the date
+        # list if such filers matter to a universe.
+        #
+        # API NOTE (deviation from plan literal): xbrl-filings-api 1.0 keys
+        # filters/sort on the dotted query-attribute constants (Filing.*),
+        # takes `limit` (not `max_size`), and needs ScopeFlag.GET_ENTITY to
+        # populate f.entity. Verified against the installed package.
+        for year in range(start, end + 1):
+            filings = xf.get_filings(
+                filters={Filing.LAST_END_DATE: [f"{year}-{m:02d}-{d:02d}"
+                                                for m, d in [(12, 31), (3, 31),
+                                                             (6, 30), (9, 30)]]},
+                sort="-" + Filing.PROCESSED_TIME, limit=xf.NO_LIMIT,
+                flags=ScopeFlag.GET_ENTITY,
+            )
+            for f in filings:
+                lei = getattr(f.entity, "identifier", None) if f.entity else None
+                if lei not in leis:
+                    continue
+                key = (lei, str(f.last_end_date))
+                cur = best.get(key)
+                if cur is None or self._newer(f, cur):
+                    best[key] = f
+        yield from best.values()
+
+    @staticmethod
+    def _newer(a, b) -> bool:
+        pa, pb = str(a.processed_time or ""), str(b.processed_time or "")
+        if pa != pb:
+            return pa > pb
+        return str(getattr(a, "language", "")) == "en"
 
     def fetch(self, filing_ref):
-        """Download the filing's xBRL-JSON via xbrl-filings-api, cache under
-        raw_dir('eu'). Returns (oim_dict, meta).
-        STUB here — Task 12c REPLACES this with the full implementation."""
-        raise NotImplementedError("implemented in Task 12c")
+        """Download one filing's xBRL-JSON -> (oim_dict, meta). Caches the JSON
+        at raw_dir('eu')/<filing_index>.json; never re-fetched once present."""
+        import json
+        import urllib.request
+        from src.globalfs.schema import fiscal_year_for
+        from src.globalfs.storage import raw_dir
+
+        f = filing_ref  # an xbrl-filings-api Filing object
+        fid = str(f.filing_index).replace("/", "_")
+        cache = raw_dir("eu") / f"{fid}.json"
+        if cache.exists():
+            oim = json.loads(cache.read_text())
+        else:
+            with urllib.request.urlopen(f.json_url) as resp:  # noqa: S310
+                oim = json.loads(resp.read())
+            cache.write_text(json.dumps(oim))
+
+        own_instant = str(f.last_end_date)
+        own_duration = self._infer_own_duration(oim, own_instant)
+        lei = f.entity.identifier
+        ds = own_duration.split("/")[0]
+        meta = dict(
+            entity_id=lei,
+            entity_name=getattr(self, "_names", {}).get(lei, lei),
+            fiscal_year=fiscal_year_for(ds, own_instant),
+            filing_date=str(f.processed_time or "")[:10],
+            source_filing_id=f"eu:{fid}", is_amendment=False,
+            own_duration=own_duration, own_instant=own_instant,
+        )
+        return oim, meta
+
+    @staticmethod
+    def _infer_own_duration(oim: dict, own_instant: str) -> str:
+        """The filing's own reporting duration = the LONGEST default-context
+        duration period ending at own_instant (comparative periods end a year
+        earlier; segment periods are excluded by the default-context filter at
+        extract time, but excluding them here too keeps the inference clean)."""
+        candidates = set()
+        for fact in oim.get("facts", {}).values():
+            dims = fact.get("dimensions", {})
+            if not _is_default_context(dims):
+                continue
+            period = dims.get("period", "")
+            if "/" in period and period.endswith("/" + own_instant.split("T")[0]):
+                candidates.add(period)
+        if not candidates:
+            # 12-month fallback
+            from src.globalfs.periods import full_year_span
+            s, e = full_year_span(own_instant[:10])
+            return f"{s}/{e}"
+        return max(candidates, key=_duration_days)
 
     def extract_facts(self, payload) -> pd.DataFrame:
         oim, meta = payload
         return xbrl_json_to_facts(oim, **meta)
+
+
+def _duration_days(period: str) -> int:
+    import datetime as dt
+    a, b = period.split("/")
+    return (dt.date.fromisoformat(b[:10]) - dt.date.fromisoformat(a[:10])).days

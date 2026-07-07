@@ -12,7 +12,6 @@ names; the coverage report breaks out "unmapped because non-standard account_id"
 from __future__ import annotations
 
 import math
-import time
 
 import pandas as pd
 
@@ -30,7 +29,6 @@ REPRT_CODE = {"FY": "11011", "HY": "11012", "Q1": "11013", "Q3": "11014"}
 _SJ_TO_STMT = {"BS": "BS", "IS": "IS", "CIS": "IS", "CF": "CF"}
 
 _NONSTANDARD = "-표준계정과목아님-"
-_KR_REQUEST_SPACING_S = 0.0  # DART is quota-limited, not spacing-limited
 
 
 def _won(amount: str | float | None) -> float | None:
@@ -121,38 +119,71 @@ class KRAdapter(Adapter):
         # quarantine for filings that were never actually attempted.
         self.state = state or IngestState("kr", daily_budget=daily_budget)
 
-    def list_filings(self, period_range):
-        """Yield (corp_code, year, period_type, consolidated) request keys for
-        the universe × years × {FY,HY,Q1,Q3} × {CFS,OFS}.
-        STUB here — Task 12c REPLACES this method with the registry-driven
-        implementation (complete code in Task 12c Step 3)."""
-        raise NotImplementedError("implemented in Task 12c")
+    def list_filings(self, period_range, universe: str | None = None):
+        """Yield (corp_code, year, period_type, consolidated) request keys:
+        universe kr entities x years x {FY,HY,Q1,Q3} x {CFS(True),OFS(False)}.
+        Korea emits Q1/Q3 (cumulative quarterlies) + HY + FY per spec."""
+        from src.globalfs import registry
+        start, end = period_range
+        reg = (registry.load_universe_file(universe) if universe
+               else registry.load_registry())
+        kr = reg[reg["market"] == "kr"]
+        self._names = dict(zip(kr["local_id"], kr["name"]))  # for fetch meta
+        for corp_code in kr["local_id"]:
+            for year in range(start, end + 1):
+                for period_type in ("FY", "HY", "Q1", "Q3"):
+                    for consolidated in (True, False):
+                        yield (corp_code, year, period_type, consolidated)
 
     def fetch(self, filing_ref):
-        """Call finstate_all for one (corp, year, period, basis).
+        """One finstate_all call -> (rows_df, meta) payload, or None if the
+        company did not file that period/basis (DART status 013 -> 'empty').
 
-        OpenDartReader signature (finstate_all):
+        OpenDartReader call:
             dart.finstate_all(corp, bsns_year, reprt_code=?, fs_div='CFS'|'OFS')
-        where `corp` is corp_code or ticker, bsns_year is e.g. '2023',
-        reprt_code from REPRT_CODE, fs_div selects consolidated(CFS)/separate(OFS).
-        Returns a DataFrame; empty/None => DART status 013 (not filed) => 'empty'
-        outcome (terminal). Respect self.state.consume_budget() before calling.
+        reprt_code: FY=11011, HY=11012, Q1=11013, Q3=11014 (REPRT_CODE).
+        Raises BudgetExhausted (never a per-filing failure) when the daily
+        quota is spent — the CLI stops cleanly and resumes tomorrow.
         """
+        from src.globalfs.schema import fiscal_year_for
+        from src.globalfs.state import BudgetExhausted
+        from src.globalfs import periods
+
         corp_code, year, period_type, consolidated = filing_ref
         if not self.state.consume_budget():
-            # Task 7 contract: MUST be BudgetExhausted, not a generic error —
-            # the ingest loop catches it specifically to stop cleanly; a plain
-            # RuntimeError would fall to the generic failure handler, record
-            # 'failed', and quarantine the unprocessed tail within three
-            # budget-limited days.
-            raise BudgetExhausted("daily DART budget exhausted; resume tomorrow")
+            raise BudgetExhausted(f"kr daily budget spent at {corp_code}:{year}")
         fs_div = "CFS" if consolidated else "OFS"
-        if _KR_REQUEST_SPACING_S:
-            time.sleep(_KR_REQUEST_SPACING_S)
         df = self.dart.finstate_all(
             corp_code, str(year), reprt_code=REPRT_CODE[period_type], fs_div=fs_div
         )
-        return df  # None/empty handled by caller -> record 'empty'
+        if df is None or len(df) == 0:
+            return None  # orchestrator records 'empty' (terminal)
+
+        ps, pe = periods.kr_period_bounds(year, period_type)
+        # Prefer the payload's actual dates when parseable: thstrm_dt looks
+        # like '2023.01.01 ~ 2023.12.31' (duration) or '2023.12.31' (instant).
+        dt_raw = str(df.iloc[0].get("thstrm_dt", "") or "")
+        if "~" in dt_raw:
+            a, b = [s.strip().replace(".", "-") for s in dt_raw.split("~")]
+            if len(a) == 10 and len(b) == 10:
+                ps, pe = a, b
+
+        rcept = str(df.iloc[0].get("rcept_no", "") or "")
+        filing_date = (f"{rcept[0:4]}-{rcept[4:6]}-{rcept[6:8]}"
+                       if len(rcept) >= 8 else f"{year + 1}-03-31")
+        fy_full_start, fy_full_end = periods.kr_period_bounds(year, "FY")
+        meta = dict(
+            corp_code=corp_code,
+            entity_name=getattr(self, "_names", {}).get(corp_code, corp_code),
+            # normative fiscal_year from the FULL fiscal-year span; interim
+            # rows inherit it (schema.fiscal_year_for contract).
+            fiscal_year=fiscal_year_for(fy_full_start, fy_full_end),
+            period_type=period_type, consolidated=consolidated,
+            filing_date=filing_date, source_filing_id=f"kr:{rcept or corp_code}",
+            is_amendment=False,  # DART re-issues under a new rcept_no; latest wins
+            period_start=ps, period_end=pe,
+        )
+        return df, meta
 
     def extract_facts(self, payload) -> pd.DataFrame:
         """payload = (rows_df, meta_dict). meta carries corp_code, name, year,
