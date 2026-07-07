@@ -1,0 +1,41 @@
+{
+  "facts": {
+    "f1": {
+      "dimensions": {
+        "concept": "ifrs-full:Revenue",
+        "entity": "lei:SAP",
+        "period": "2023-01-01/2023-12-31",
+        "unit": "iso4217:EUR"
+      },
+      "value": "31207000000"
+    },
+    "f2": {
+      "dimensions": {
+        "concept": "ifrs-full:Revenue",
+        "entity": "lei:SAP",
+        "period": "2023-01-01/2023-12-31",
+        "unit": "iso4217:EUR",
+        "ifrs-full:OperatingSegmentsMember": "sap:CloudMember"
+      },
+      "value": "12000000000"
+    },
+    "f3": {
+      "dimensions": {
+        "concept": "ifrs-full:Assets",
+        "entity": "lei:SAP",
+        "period": "2023-12-31",
+        "unit": "iso4217:EUR"
+      },
+      "value": "70000000000"
+    },
+    "f4": {
+      "dimensions": {
+        "concept": "ifrs-full:Revenue",
+        "entity": "lei:SAP",
+        "period": "2022-01-01/2022-12-31",
+        "unit": "iso4217:EUR"
+      },
+      "value": "30871000000"
+    }
+  }
+}

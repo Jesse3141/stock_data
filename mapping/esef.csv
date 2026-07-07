@@ -1,0 +1,6 @@
+taxonomy,native_concept,canonical_field,priority,weight
+esef,ifrs-full:Revenue,Revenue,1,1
+esef,ifrs-full:RevenueFromContractsWithCustomers,Revenue,2,1
+esef,ifrs-full:Assets,TotalAssets,1,1
+esef,ifrs-full:Equity,Equity,1,1
+esef,ifrs-full:Liabilities,TotalLiabilities,1,1
