@@ -26,7 +26,7 @@
         "period": "2023-12-31",
         "unit": "iso4217:EUR"
       },
-      "value": "70000000000"
+      "value": "68331000000"
     },
     "f4": {
       "dimensions": {
@@ -36,6 +36,24 @@
         "unit": "iso4217:EUR"
       },
       "value": "30871000000"
+    },
+    "f5": {
+      "dimensions": {
+        "concept": "ifrs-full:Liabilities",
+        "entity": "lei:SAP",
+        "period": "2023-12-31",
+        "unit": "iso4217:EUR"
+      },
+      "value": "24925000000"
+    },
+    "f6": {
+      "dimensions": {
+        "concept": "ifrs-full:Equity",
+        "entity": "lei:SAP",
+        "period": "2023-12-31",
+        "unit": "iso4217:EUR"
+      },
+      "value": "43406000000"
     }
   }
 }

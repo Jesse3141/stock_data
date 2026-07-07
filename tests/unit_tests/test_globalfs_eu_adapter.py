@@ -237,9 +237,10 @@ def test_classify_stmt_cash_and_cash_equivalents_is_cf():
 
 
 def test_fixture_roundtrip():
-    # Hardening 4 (fixture must not be orphaned): load the on-disk fixture (same
-    # content as _oim(); Task 13 replaces it with a real recording) and run the
-    # full extraction path with the SAP meta.
+    # Task 13: the on-disk fixture is now the SAP FY2023 golden payload —
+    # full BS (Assets/Liabilities/Equity) + Revenue, hand-authored from
+    # published figures, plus a dimensional (segment) Revenue and a prior-year
+    # Revenue that the default-context / own-period filters must drop.
     oim = json.loads(FIX.read_text(encoding="utf-8"))
     facts = xbrl_json_to_facts(
         oim, entity_id="SAP_LEI", entity_name="SAP SE", fiscal_year=2023,
@@ -249,14 +250,21 @@ def test_fixture_roundtrip():
     )
     assert list(facts.columns) == FACT_COLUMNS
     validate_fact_frame(facts)
-    # f2 (dimensional) and f4 (prior-year) dropped; Revenue + Assets survive.
-    assert len(facts) == 2
-    assert set(facts["concept"]) == {"ifrs-full:Revenue", "ifrs-full:Assets"}
-    # Fix 3: pin the surviving VALUES so fixture value drift fails the test.
+    # f2 (dimensional) and f4 (prior-year) dropped; Revenue + full BS survive.
+    assert len(facts) == 4
+    assert set(facts["concept"]) == {
+        "ifrs-full:Revenue", "ifrs-full:Assets",
+        "ifrs-full:Liabilities", "ifrs-full:Equity"}
+    # Pin the surviving VALUES so fixture value drift fails the test. Balance:
+    # Assets 68,331 = Liabilities 24,925 + Equity 43,406 (EUR million).
     rev = facts[facts["concept"] == "ifrs-full:Revenue"]
     assert rev["value"].iloc[0] == 31207000000.0
     assets = facts[facts["concept"] == "ifrs-full:Assets"]
-    assert assets["value"].iloc[0] == 70000000000.0
+    assert assets["value"].iloc[0] == 68331000000.0
+    liab = facts[facts["concept"] == "ifrs-full:Liabilities"]
+    assert liab["value"].iloc[0] == 24925000000.0
+    equity = facts[facts["concept"] == "ifrs-full:Equity"]
+    assert equity["value"].iloc[0] == 43406000000.0
 
 
 def test_newer_dedup_is_fully_deterministic():

@@ -155,14 +155,25 @@ def test_value_non_finite_dropped():
 
 
 def test_fixture_roundtrip():
-    # M2: keep the seed fixture honest (Task 13 replaces it with a real
-    # recorded Toyota payload) — load it and run the full extraction path.
+    # Task 13: the on-disk fixture is now the Toyota FYE-2024-03 IFRS golden
+    # payload (jpigp_cor:*IFRS concepts, hand-authored from published figures).
+    # It carries the full BS (Assets/Liabilities/Equity) + Revenue plus one
+    # prior-year comparative that the own-period filter must drop. Uses an IFRS
+    # meta (accounting_standard drives the jpigp taxonomy at mapping time).
+    ifrs_meta = dict(_meta())
+    ifrs_meta["accounting_standard"] = "IFRS"
     raw = json.loads(FIX.read_text(encoding="utf-8"))
-    facts = raw_facts_to_facts(raw, **_meta())
+    facts = raw_facts_to_facts(raw, **ifrs_meta)
     assert list(facts.columns) == FACT_COLUMNS
     validate_fact_frame(facts)
-    assert len(facts) == 2
-    assert set(facts["concept"]) == {"jppfs_cor:NetSales", "jppfs_cor:Assets"}
+    # comparative jpigp_cor:RevenueIFRS (2022-04-01..2023-03-31) dropped -> 4 own-period facts
+    assert len(facts) == 4
+    assert set(facts["concept"]) == {
+        "jpigp_cor:RevenueIFRS", "jpigp_cor:AssetsIFRS",
+        "jpigp_cor:LiabilitiesIFRS", "jpigp_cor:EquityIFRS"}
+    rev = facts[facts["concept"] == "jpigp_cor:RevenueIFRS"]
+    assert len(rev) == 1
+    assert rev["value"].iloc[0] == 45095325000000.0
 
 
 @pytest.mark.live

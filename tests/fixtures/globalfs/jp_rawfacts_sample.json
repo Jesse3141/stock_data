@@ -1,8 +1,17 @@
 [
- {"concept": "jppfs_cor:NetSales", "value": 45095325000000.0,
+ {"concept": "jpigp_cor:RevenueIFRS", "value": 45095325000000.0,
   "context_start": "2023-04-01", "context_end": "2024-03-31",
   "stmt": "IS", "unit": "JPY"},
- {"concept": "jppfs_cor:Assets", "value": 90114296000000.0,
+ {"concept": "jpigp_cor:AssetsIFRS", "value": 90114296000000.0,
   "context_start": null, "context_end": "2024-03-31",
-  "stmt": "BS", "unit": "JPY"}
+  "stmt": "BS", "unit": "JPY"},
+ {"concept": "jpigp_cor:LiabilitiesIFRS", "value": 54874958000000.0,
+  "context_start": null, "context_end": "2024-03-31",
+  "stmt": "BS", "unit": "JPY"},
+ {"concept": "jpigp_cor:EquityIFRS", "value": 35239338000000.0,
+  "context_start": null, "context_end": "2024-03-31",
+  "stmt": "BS", "unit": "JPY"},
+ {"concept": "jpigp_cor:RevenueIFRS", "value": 37154298000000.0,
+  "context_start": "2022-04-01", "context_end": "2023-03-31",
+  "stmt": "IS", "unit": "JPY"}
 ]
