@@ -191,3 +191,102 @@ def apply_derivations(resolved: dict[str, float],
     for rule in DERIVATIONS:
         rule(r, ctx)
     return r
+
+
+_TAXONOMY_FOR_STANDARD = {
+    "US-GAAP": "us_gaap",
+    "K-IFRS": "kifrs",
+    "IFRS": "esef",     # EU IFRS filings; overridden for JP below by adapter-set concept prefix
+}
+
+_KEY = ["market", "entity_id", "fiscal_year", "period_type", "consolidated"]
+_META_CARRY = ["entity_name", "currency", "market", "accounting_standard"]
+
+
+def _taxonomy_for_group(g: pd.DataFrame) -> str:
+    """Pick the mapping taxonomy for a fact group.
+
+    JP is special: J-GAAP filers use jppfs, IFRS filers use jpigp — both carry
+    accounting_standard but differ by concept prefix. Everything else keys off
+    accounting_standard directly.
+    """
+    market = g["market"].iloc[0]
+    std = g["accounting_standard"].iloc[0]
+    if market == "jp":
+        return "jpigp" if std == "IFRS" else "jppfs"
+    return _TAXONOMY_FOR_STANDARD.get(std, "esef")
+
+
+def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
+    """Map an arbitrary FactFrame into the canonical table (one row per key).
+
+    Dedup: within each key, keep only the rows of the single latest filing_date
+    (the WHOLE latest filing wins, never mixing amended + original figures).
+    """
+    from src.globalfs.schema import validate_fact_frame
+    validate_fact_frame(facts)
+    if len(facts) == 0:
+        return pd.DataFrame(columns=_canonical_columns())
+
+    rows = []
+    for key, g in facts.groupby(_KEY, dropna=False):
+        # per-row dedup: keep only the single latest filing for this canonical
+        # key. Tie-break when two filings share a filing_date: highest
+        # source_filing_id wins — deterministic, and still never mixes filings.
+        latest = g["filing_date"].max()
+        g = g[g["filing_date"] == latest]
+        winner = g["source_filing_id"].max()
+        g = g[g["source_filing_id"] == winner]
+        taxonomy = _taxonomy_for_group(g)
+        resolved = apply_derivations(resolve_fields(g, taxonomy), g, taxonomy)
+        row = dict(zip(_KEY, key))
+        row.update(resolved)
+        for c in _META_CARRY:
+            row[c] = g[c].iloc[0]
+        row["source_filing_id"] = winner
+        row["filing_date"] = latest
+        row["period_start"] = g["period_start"].dropna().min()
+        row["period_end"] = g["period_end"].max()
+        row["coverage_score"] = coverage_score(resolved)
+        row["AssetsEqLiabEquity_cat"] = assets_eq_liab_equity_cat(resolved)
+        rows.append(row)
+    return pd.DataFrame(rows)[_canonical_columns()]
+
+
+def _canonical_columns() -> list[str]:
+    return (
+        _KEY[:1] + ["entity_id", "entity_name", "fiscal_year", "period_type",
+                    "consolidated"]
+        + CANONICAL_FIELDS
+        + ["currency", "accounting_standard", "period_start", "period_end",
+           "filing_date", "source_filing_id", "coverage_score",
+           "AssetsEqLiabEquity_cat"]
+    )
+
+
+def coverage_score(resolved: dict[str, float]) -> float:
+    """Fraction of the 22 canonical statement fields that are non-null.
+
+    NOTE (spec limitation): conflates not-applicable (a bank with no Inventories)
+    with genuinely-missing. No per-sector weighting in v1.
+    """
+    present = sum(1 for f in CANONICAL_FIELDS if pd.notna(resolved.get(f)))
+    return present / len(CANONICAL_FIELDS)
+
+
+def assets_eq_liab_equity_cat(resolved: dict[str, float]) -> float:
+    """Error bucket for TotalAssets == TotalLiabilities + Equity.
+
+    Buckets mirror secfsdstools: 0 (exact), 1 (<1%), 5 (<5%), 10 (<10%),
+    100 (>=10%). Returns NaN if any of the three inputs is missing.
+    """
+    a, l, e = resolved.get("TotalAssets"), resolved.get("TotalLiabilities"), resolved.get("Equity")
+    if pd.isna(a) or pd.isna(l) or pd.isna(e) or a == 0:
+        return np.nan
+    err = abs(a - (l + e)) / abs(a)
+    if err == 0:
+        return 0
+    for thr, cat in [(0.01, 1), (0.05, 5), (0.10, 10)]:
+        if err < thr:
+            return cat
+    return 100

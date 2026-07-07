@@ -125,3 +125,45 @@ def test_sibling_sum_single_component_keeps_csv_pick():
     resolved = mapping.resolve_fields(facts, "us_gaap")
     out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
     assert out["ShortTermDebt"] == 30.0  # only one component -> CSV pick stands
+
+
+def test_map_facts_to_canonical_one_row_per_key():
+    facts = _facts([
+        _base("Revenues", 100.0),
+        _base("CostOfRevenue", 60.0),
+        _base("Assets", 500.0, stmt="BS"),
+    ])
+    canon = mapping.map_facts_to_canonical(facts)
+    assert len(canon) == 1
+    row = canon.iloc[0]
+    assert row["Revenue"] == 100.0
+    assert row["GrossProfit"] == 40.0  # derived
+    assert row["TotalAssets"] == 500.0
+    assert row["market"] == "us"
+    assert row["fiscal_year"] == 2023
+    assert row["period_type"] == "FY"
+    assert bool(row["consolidated"]) is True
+
+
+def test_map_facts_dedup_latest_filing_wins_whole_row():
+    original = [_base("Revenues", 100.0), _base("Assets", 500.0, stmt="BS")]
+    amended = []
+    for r in [_base("Revenues", 111.0), _base("Assets", 555.0, stmt="BS")]:
+        r["filing_date"] = "2023-06-01"  # later
+        r["is_amendment"] = True
+        r["source_filing_id"] = "us:f2"
+        amended.append(r)
+    canon = mapping.map_facts_to_canonical(_facts(original + amended))
+    assert len(canon) == 1
+    assert canon.iloc[0]["Revenue"] == 111.0     # amended value
+    assert canon.iloc[0]["TotalAssets"] == 555.0  # from SAME amended filing
+    assert canon.iloc[0]["source_filing_id"] == "us:f2"
+
+
+def test_map_facts_separate_consolidated_are_distinct_rows():
+    con = [_base("Revenues", 100.0)]
+    sep = [_base("Revenues", 90.0)]
+    for r in sep:
+        r["consolidated"] = False
+    canon = mapping.map_facts_to_canonical(_facts(con + sep))
+    assert len(canon) == 2
