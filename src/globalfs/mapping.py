@@ -165,19 +165,24 @@ def _derive_operating_income(r: dict, ctx: DerivationContext) -> None:
 
 # Per-taxonomy component lists for summed fields. Task 11 extends these when it
 # completes the mapping CSVs (kifrs/jppfs component names noted there).
+# Concept-name form MUST match what each adapter emits into the fact frame:
+# us_gaap bare tags, kifrs 'ifrs-full_' underscore (DART account_id form),
+# jppfs 'jppfs_cor:' colon form. A mismatched prefix silently disables the sum.
 _SHORT_TERM_DEBT_COMPONENTS = {
     "us_gaap": ["ShortTermBorrowings", "LongTermDebtCurrent"],
-    # Task 11 adds e.g.:
-    # "kifrs": ["ifrs-full_ShorttermBorrowings", "ifrs-full_CurrentPortionOfLongtermBorrowings"],
-    # "jppfs": ["jppfs_cor:ShortTermLoansPayable", "jppfs_cor:CurrentPortionOfLongTermLoansPayable"],
+    "kifrs": ["ifrs-full_ShorttermBorrowings",
+              "ifrs-full_CurrentPortionOfLongtermBorrowings"],
+    "jppfs": ["jppfs_cor:ShortTermLoansPayable",
+              "jppfs_cor:CurrentPortionOfLongTermLoansPayable"],
 }
 
 _CAPEX_COMPONENTS: dict[str, list[str]] = {
     # Components are OUTFLOWS in source data; the sum is negated (sign=-1) to
     # match the canonical CapEx convention, mirroring the CSV's weight -1 for
-    # single-concept picks. Task 11 fills per-taxonomy lists, e.g.:
-    # "us_gaap": ["PaymentsToAcquirePropertyPlantAndEquipment",
-    #             "PaymentsToAcquireIntangibleAssets"],
+    # single-concept picks. The sum only fires when BOTH are reported; the
+    # common one-component case is covered by the CSV single-concept pick.
+    "us_gaap": ["PaymentsToAcquirePropertyPlantAndEquipment",
+                "PaymentsToAcquireIntangibleAssets"],
 }
 
 

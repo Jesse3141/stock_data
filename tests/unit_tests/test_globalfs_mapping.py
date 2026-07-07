@@ -244,3 +244,17 @@ def test_taxonomy_for_group_selection():
     assert mapping._taxonomy_for_group(g("kr", "K-IFRS")) == "kifrs"
     assert mapping._taxonomy_for_group(g("eu", "IFRS")) == "esef"
     assert mapping._taxonomy_for_group(g("eu", "SOMETHING-ELSE")) == "esef"
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize("taxonomy,min_fields", [
+    ("us_gaap", 20), ("kifrs", 18), ("jppfs", 18), ("jpigp", 16), ("esef", 18),
+])
+def test_mapping_tables_cover_most_canonical_fields(taxonomy, min_fields):
+    m = mapping.load_mapping_table(taxonomy)
+    covered = set(m["canonical_field"])
+    assert len(covered) >= min_fields, (
+        f"{taxonomy} covers only {sorted(covered)}"
+    )
