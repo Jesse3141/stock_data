@@ -167,3 +167,35 @@ def test_map_facts_separate_consolidated_are_distinct_rows():
         r["consolidated"] = False
     canon = mapping.map_facts_to_canonical(_facts(con + sep))
     assert len(canon) == 2
+
+
+def test_coverage_score_is_fraction_non_null():
+    resolved = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    resolved["Revenue"] = 1.0
+    resolved["TotalAssets"] = 1.0
+    # 2 of 22 fields present
+    assert mapping.coverage_score(resolved) == pytest.approx(2 / 22)
+
+
+def test_assets_eq_liab_equity_cat_buckets():
+    # exact: Assets == Liabilities + Equity
+    exact = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    exact.update(TotalAssets=100.0, TotalLiabilities=60.0, Equity=40.0)
+    assert mapping.assets_eq_liab_equity_cat(exact) == 0
+    # ~4% error -> bucket 5
+    near = dict(exact); near["Equity"] = 44.0  # 104 vs 100 -> 4%
+    assert mapping.assets_eq_liab_equity_cat(near) == 5
+    # missing inputs -> NaN
+    miss = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    assert pd.isna(mapping.assets_eq_liab_equity_cat(miss))
+
+
+def test_sign_violations_flags_wrong_signs_both_directions():
+    resolved = {f: np.nan for f in mapping.CANONICAL_FIELDS}
+    resolved["Revenue"] = -5.0        # expected '+' -> violation
+    resolved["CapEx"] = -10.0         # outflow after weight -1 -> expected '-' -> ok
+    resolved["DividendsPaid"] = 3.0   # POSITIVE after weight -> violates '-'
+    viol = mapping.sign_violations(resolved)
+    assert "Revenue" in viol
+    assert "CapEx" not in viol
+    assert "DividendsPaid" in viol

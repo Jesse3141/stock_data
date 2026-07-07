@@ -290,3 +290,18 @@ def assets_eq_liab_equity_cat(resolved: dict[str, float]) -> float:
         if err < thr:
             return cat
     return 100
+
+
+def sign_violations(resolved: dict[str, float]) -> list[str]:
+    """Return canonical fields whose value violates its EXPECTED_SIGN."""
+    out = []
+    for f in CANONICAL_FIELDS:
+        v = resolved.get(f)
+        if pd.isna(v):
+            continue
+        sign = EXPECTED_SIGN[f]
+        if sign == "+" and v < 0:
+            out.append(f)
+        elif sign == "-" and v > 0:
+            out.append(f)
+    return out
