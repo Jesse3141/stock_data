@@ -14,3 +14,4 @@ dependencies:
       - pytest>=8
       - OpenDartReader>=0.2.2
       - edinet-tools==0.7.1
+      - xbrl-filings-api>=1.0
