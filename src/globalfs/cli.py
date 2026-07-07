@@ -1,0 +1,169 @@
+"""globalfs command-line interface.
+
+    python -m globalfs ingest <market> --years 2021-2025 [--universe NAME]
+    python -m globalfs map
+    python -m globalfs coverage
+    python -m globalfs retry <market>
+
+The CLI stays thin: ingest orchestrates one market's fetch/extract loop honoring
+the ingest state (resume/skip/quarantine) and daily budget; map/coverage delegate
+to pipeline; retry requeues non-quarantined failures for the next ingest.
+"""
+from __future__ import annotations
+
+_MARKETS = ["kr", "jp", "eu", "us"]
+
+
+def _parse_years(s: str) -> tuple[int, int]:
+    a, b = s.split("-")
+    return int(a), int(b)
+
+
+def _ingest(market: str, years: tuple[int, int], universe: str | None) -> None:
+    """Orchestrate one market's ingest: list_filings -> (skip via state) ->
+    fetch -> extract_facts -> append facts/<market>/<year>.parquet, recording
+    every attempted key's outcome (ok/empty/failed) and honoring the daily
+    budget. Adapters are constructed here from keys in the env
+    (DART_API_KEY / EDINET_API_KEY); per-market wiring lives in each adapter's
+    list_filings/fetch/extract_facts.
+    """
+    from src.globalfs.state import IngestState, BudgetExhausted
+
+    if market == "us":
+        _ingest_us(years)
+        return
+
+    # ONE IngestState instance per run, shared with the adapter (KR consumes its
+    # daily budget through it) so state.save() below persists BOTH the outcome
+    # records and the budget counter. Never let the adapter construct a second
+    # instance — see KRAdapter.__init__.
+    _DAILY_BUDGETS = {"kr": 18000}
+    state = IngestState(market, daily_budget=_DAILY_BUDGETS.get(market))
+    adapter = _build_adapter(market, state)
+    # A universe (named file over the registry) narrows entity ids; list_filings
+    # expands the (entity x year x period x basis) request grid. Task 12c
+    # provides each market's implementation.
+    for filing_ref in adapter.list_filings(years, universe):
+        key = ":".join(str(x) for x in filing_ref)
+        if state.should_skip(key):
+            continue
+        try:
+            payload = adapter.fetch(filing_ref)
+            if payload is None or _is_empty(payload):
+                state.record(key, "empty")   # terminal: company did not file it
+                continue
+            facts = adapter.extract_facts(payload)
+            _append_facts(market, facts)
+            state.record(key, "ok")
+        except BudgetExhausted:
+            # NOT a per-filing failure: this key was never attempted. Stop
+            # cleanly; tomorrow's resume re-yields it (no state record written,
+            # so it is neither skipped nor counted toward quarantine).
+            state.save()
+            print(f"{market}: daily budget exhausted; stopping cleanly - "
+                  f"re-run tomorrow to resume")
+            return
+        except Exception as exc:  # per-filing isolation: one break never kills the run
+            state.record(key, "failed", reason=_classify_error(exc))
+        finally:
+            state.save()
+
+
+def _ingest_us(years: tuple[int, int]) -> None:
+    """US bridge: no network. Read the local secfsdstools cache per registry CIK."""
+    from src.globalfs.adapters.us import USAdapter
+    from src.globalfs import registry
+
+    reg = registry.load_registry()
+    us = reg[reg["market"] == "us"]
+    ad = USAdapter()
+    for local_id in us["local_id"]:
+        facts = ad.extract_facts_for_cik(int(local_id))
+        facts = facts[facts["fiscal_year"].between(years[0], years[1])]
+        _append_facts("us", facts)
+
+
+def _append_facts(market: str, facts) -> None:
+    import pandas as pd
+    from src.globalfs.storage import facts_path, write_parquet, read_parquet
+
+    for year, g in facts.groupby("fiscal_year"):
+        path = facts_path(market, int(year))
+        if path.exists():
+            g = pd.concat([read_parquet(path), g], ignore_index=True)
+        g = g.drop_duplicates(
+            subset=["entity_id", "fiscal_year", "period_type", "consolidated",
+                    "stmt", "concept", "source_filing_id"], keep="last")
+        write_parquet(g, path)
+
+
+def _build_adapter(market: str, state):
+    """state: the run's shared IngestState — KR consumes its budget via it."""
+    import os
+
+    if market == "kr":
+        from src.globalfs.adapters.kr import KRAdapter
+        return KRAdapter(os.environ["DART_API_KEY"], state=state)
+    if market == "jp":
+        from src.globalfs.adapters.jp import JPAdapter
+        return JPAdapter(os.environ["EDINET_API_KEY"])
+    if market == "eu":
+        from src.globalfs.adapters.eu import EUAdapter
+        return EUAdapter()
+    raise ValueError(market)
+
+
+def _is_empty(payload) -> bool:
+    rows = payload[0] if isinstance(payload, tuple) else payload
+    return rows is None or (hasattr(rows, "__len__") and len(rows) == 0)
+
+
+def _classify_error(exc: Exception) -> str:
+    name = type(exc).__name__.lower()
+    if "value" in name or "validation" in name:
+        return "validation"
+    if "parse" in name:
+        return "parse"
+    return "fetch"
+
+
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+    import sys
+
+    from src.globalfs import pipeline
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="globalfs")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("ingest")
+    pi.add_argument("market")
+    pi.add_argument("--years", required=True)
+    pi.add_argument("--universe", default=None)
+
+    sub.add_parser("map")
+    sub.add_parser("coverage")
+    pr = sub.add_parser("retry")
+    pr.add_argument("market")
+
+    args = p.parse_args(argv)
+    if args.cmd == "ingest":
+        if args.market not in _MARKETS:
+            p.error(f"unknown market {args.market!r}; choose from {sorted(_MARKETS)}")
+        _ingest(args.market, _parse_years(args.years), args.universe)
+    elif args.cmd == "map":
+        pipeline.map_all()
+        print("wrote canonical/all.parquet")
+    elif args.cmd == "coverage":
+        rep = pipeline.coverage_report()
+        print(rep.to_string(index=False))
+    elif args.cmd == "retry":
+        # Requeue only non-quarantined failures; quarantined keys stay skipped.
+        from src.globalfs.state import IngestState
+        st = IngestState(args.market)
+        n = st.reset_retriable_failures()
+        st.save()
+        print(f"requeued {n} retriable failure(s) for {args.market}; "
+              f"re-run `ingest {args.market}` to replay "
+              f"({len(st.quarantined_keys())} quarantined keys untouched)")

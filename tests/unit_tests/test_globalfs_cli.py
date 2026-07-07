@@ -57,3 +57,78 @@ def test_coverage_report_merges_ingest_state(tmp_path, monkeypatch):
     assert kr["failed"] == 1
     assert kr["quarantined"] == 1
     assert kr["canonical_rows"] == 0   # nothing mapped for kr yet
+
+
+def test_cli_map_invokes_pipeline(monkeypatch, capsys):
+    called = {}
+    monkeypatch.setattr("src.globalfs.pipeline.map_all", lambda: called.setdefault("map", True) or pd.DataFrame())
+    from src.globalfs.cli import main
+    main(["map"])
+    assert called.get("map")
+
+
+def test_cli_coverage_prints(monkeypatch, capsys):
+    monkeypatch.setattr("src.globalfs.pipeline.coverage_report",
+                        lambda: pd.DataFrame([{"market": "us", "canonical_rows": 1,
+                                               "mean_coverage": 0.5,
+                                               "validation_pass_rate": 1.0}]))
+    from src.globalfs.cli import main
+    main(["coverage"])
+    assert "us" in capsys.readouterr().out
+
+
+def test_cli_ingest_unknown_market_errors():
+    from src.globalfs.cli import main
+    with pytest.raises(SystemExit):
+        main(["ingest", "zz", "--years", "2021-2025"])
+
+
+def test_cli_retry_requeues_failures(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.state import IngestState
+    st = IngestState("kr")
+    st.record("kr:1:2023:FY:CFS", "failed", reason="fetch")
+    st.save()
+    from src.globalfs.cli import main
+    main(["retry", "kr"])
+    assert "requeued 1" in capsys.readouterr().out
+    st2 = IngestState("kr")
+    assert not st2.should_skip("kr:1:2023:FY:CFS")
+
+
+def test_ingest_budget_exhausted_never_recorded_as_failed(tmp_path, monkeypatch):
+    # DISCRIMINATING TEST (Task 7 BudgetExhausted contract): BudgetExhausted
+    # subclasses RuntimeError, so the ingest loop's `except BudgetExhausted`
+    # MUST precede the generic `except Exception`. An exhausted-budget key was
+    # never actually attempted -> it must NOT get a 'failed' record (otherwise
+    # resume would burn retries and quarantine a filing it never fetched). A
+    # genuine RuntimeError, by contrast, MUST be recorded as 'failed'.
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.state import BudgetExhausted, IngestState
+    from src.globalfs import cli
+
+    class _FakeAdapter:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def list_filings(self, years, universe):
+            yield ("e1", 2023, "FY", True)
+
+        def fetch(self, ref):
+            raise self._exc
+
+    monkeypatch.setattr(
+        cli, "_build_adapter",
+        lambda market, state: _FakeAdapter(
+            BudgetExhausted("spent") if market == "kr" else RuntimeError("boom")))
+
+    cli._ingest("kr", (2023, 2023), None)      # BudgetExhausted path
+    cli._ingest("jp", (2023, 2023), None)      # genuine RuntimeError path
+
+    kr = IngestState("kr")
+    assert kr.outcome_counts() == {}                    # nothing recorded at all
+    assert not kr.should_skip("e1:2023:FY:True")        # will be re-attempted
+
+    jp = IngestState("jp")
+    assert jp.outcome_counts().get("failed") == 1       # genuine error -> failed
+    assert not jp.should_skip("e1:2023:FY:True")        # 1 < QUARANTINE_AFTER
