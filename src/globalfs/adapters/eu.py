@@ -40,6 +40,26 @@ def _is_default_context(dims: dict) -> bool:
     return set(dims.keys()).issubset(_DEFAULT_CONTEXT_KEYS)
 
 
+def _datepart(s: str) -> str:
+    """Normalize an OIM period boundary to a bare ISO date ('T...' stripped).
+
+    OIM permits dateTime instants/boundaries ('2023-12-31T00:00:00'); an
+    exact-string compare against a bare-date own_instant/own_duration would
+    silently drop every such fact (ALL BS facts vanish if filings.xbrl.org
+    ever serves timestamped periods). Defense-in-depth regardless of how Task
+    12c derives meta: strip the time part on BOTH sides of every comparison
+    and on the emitted period_start/period_end, so the frame always carries
+    bare dates (validate_fact_frame requires YYYY-MM-DD).
+    """
+    return s.split("T")[0]
+
+
+def _dur_dates(duration: str) -> tuple[str, str]:
+    """'start/end' (either side possibly dateTime) -> (bare_start, bare_end)."""
+    start, end = duration.split("/", 1)
+    return _datepart(start), _datepart(end)
+
+
 def _value(v) -> float | None:
     """Parse an OIM fact value (xBRL-JSON `value` is a string) to float, or None
     if missing/unparseable/non-finite.
@@ -92,15 +112,18 @@ def xbrl_json_to_facts(oim: dict, *, entity_id, entity_name, fiscal_year,
         period = dims.get("period", "")
         is_duration = "/" in period
         if is_duration:
-            if period != own_duration:
+            # Fix 1: compare on time-stripped boundaries (both sides) so OIM
+            # dateTime periods still match a bare-date own_duration.
+            ps, pe = _dur_dates(period)
+            if (ps, pe) != _dur_dates(own_duration):
                 continue
             stmt = _classify_stmt(concept)          # IS/CF for duration facts
-            ps, pe = period.split("/")
         else:
-            if period != own_instant:
+            pe = _datepart(period)
+            if pe != _datepart(own_instant):
                 continue
             stmt = "BS"                              # instant facts are BS
-            ps, pe = None, period
+            ps = None
         val = _value(fact.get("value"))
         if val is None:
             continue  # Hardening 2: missing/unparseable/non-finite -> drop
@@ -148,15 +171,19 @@ def _ccy(unit: str) -> str:
     return unit.split(":")[-1] if unit else "EUR"
 
 
+_CF_HINTS = ("CashFlow", "CashFlows", "CashAndCashEquivalents")
+
+
 def _classify_stmt(concept: str) -> str:
     """Coarse IS/CF split for duration facts by concept namespace/name hints.
 
-    Cash-flow concepts in the IFRS taxonomy contain 'CashFlow'/'CashFlows';
+    Cash-flow concepts in the IFRS taxonomy contain 'CashFlow'/'CashFlows' or
+    'CashAndCashEquivalents' (e.g. IncreaseDecreaseInCashAndCashEquivalents);
     everything else duration-scoped is treated as IS. BS is handled by the
     instant-context branch, not here. Refined via the mapping CSV downstream —
     stmt is advisory metadata, not a mapping key.
     """
-    return "CF" if "CashFlow" in concept else "IS"
+    return "CF" if any(h in concept for h in _CF_HINTS) else "IS"
 
 
 class EUAdapter(Adapter):

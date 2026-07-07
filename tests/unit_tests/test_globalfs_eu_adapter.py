@@ -178,6 +178,64 @@ def test_missing_concept_fact_skipped():
     assert set(facts["concept"]) == {"ifrs-full:Assets"}
 
 
+def test_datetime_instant_period_matches_and_emits_bare_date():
+    # Fix 1a: OIM permits dateTime instants. "2023-12-31T00:00:00" must match
+    # own_instant "2023-12-31" (exact-string compare would silently drop ALL
+    # BS facts), and the emitted period_end must be the bare date.
+    oim = {"facts": {
+        "a": {"dimensions": {"concept": "ifrs-full:Assets", "entity": "e",
+                             "period": "2023-12-31T00:00:00",
+                             "unit": "iso4217:EUR"},
+              "value": "70000000000"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert set(facts["concept"]) == {"ifrs-full:Assets"}
+    assert facts["period_end"].iloc[0] == "2023-12-31"
+    assert facts["period_start"].isna().all()
+
+
+def test_datetime_duration_period_matches_and_emits_bare_dates():
+    # Fix 1b: dateTime boundaries on a duration must match the bare-date
+    # own_duration, and emitted period_start/period_end are bare dates.
+    oim = {"facts": {
+        "r": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                             "period": "2023-01-01T00:00:00/2023-12-31T00:00:00",
+                             "unit": "iso4217:EUR"},
+              "value": "100"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert set(facts["concept"]) == {"ifrs-full:Revenue"}
+    assert facts["period_start"].iloc[0] == "2023-01-01"
+    assert facts["period_end"].iloc[0] == "2023-12-31"
+
+
+def test_datetime_period_with_different_date_still_dropped():
+    # Fix 1c: normalization must not over-match — a genuinely different date
+    # (even in dateTime form) is still a comparative and must be dropped.
+    oim = {"facts": {
+        "prior": {"dimensions": {"concept": "ifrs-full:Assets", "entity": "e",
+                                 "period": "2022-12-31T00:00:00",
+                                 "unit": "iso4217:EUR"},
+                  "value": "60000000000"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert len(facts) == 0
+
+
+def test_classify_stmt_cash_and_cash_equivalents_is_cf():
+    # Fix 2: real IFRS CF concepts without 'CashFlow' in the name (e.g.
+    # IncreaseDecreaseInCashAndCashEquivalents) must classify as CF, not IS.
+    oim = {"facts": {
+        "cf": {"dimensions": {
+                   "concept": "ifrs-full:IncreaseDecreaseInCashAndCashEquivalents",
+                   "entity": "e", "period": _DUR, "unit": "iso4217:EUR"},
+               "value": "500"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert len(facts) == 1
+    assert facts["stmt"].iloc[0] == "CF"
+
+
 def test_fixture_roundtrip():
     # Hardening 4 (fixture must not be orphaned): load the on-disk fixture (same
     # content as _oim(); Task 13 replaces it with a real recording) and run the
@@ -194,6 +252,11 @@ def test_fixture_roundtrip():
     # f2 (dimensional) and f4 (prior-year) dropped; Revenue + Assets survive.
     assert len(facts) == 2
     assert set(facts["concept"]) == {"ifrs-full:Revenue", "ifrs-full:Assets"}
+    # Fix 3: pin the surviving VALUES so fixture value drift fails the test.
+    rev = facts[facts["concept"] == "ifrs-full:Revenue"]
+    assert rev["value"].iloc[0] == 31207000000.0
+    assets = facts[facts["concept"] == "ifrs-full:Assets"]
+    assert assets["value"].iloc[0] == 70000000000.0
 
 
 # SAP SE Legal Entity Identifier on filings.xbrl.org. If discovery returns no
