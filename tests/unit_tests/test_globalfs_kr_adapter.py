@@ -1,0 +1,89 @@
+"""Unit tests for the KR OpenDART adapter (fixture-driven; no live API)."""
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from src.globalfs.adapters.kr import finstate_rows_to_facts, REPRT_CODE
+from src.globalfs.schema import FACT_COLUMNS, validate_fact_frame
+
+FIX = Path(__file__).parent.parent / "fixtures" / "globalfs" / "kr_finstate_sample.json"
+
+
+def _sample_rows():
+    # Shape mirrors DART fnlttSinglAcntAll rows. Amounts are raw won (strings
+    # with commas, as DART returns them). thstrm = current period.
+    return [
+        {"sj_div": "BS", "account_id": "ifrs-full_Assets", "account_nm": "자산총계",
+         "thstrm_amount": "426,621,158,000,000", "currency": "KRW"},
+        {"sj_div": "IS", "account_id": "ifrs-full_Revenue", "account_nm": "수익(매출액)",
+         "thstrm_amount": "258,935,494,000,000", "currency": "KRW"},
+        {"sj_div": "IS", "account_id": "-표준계정과목아님-", "account_nm": "영업이익",
+         "thstrm_amount": "6,566,976,000,000", "currency": "KRW"},
+    ]
+
+
+def test_reprt_code_mapping():
+    assert REPRT_CODE == {"FY": "11011", "HY": "11012", "Q1": "11013", "Q3": "11014"}
+
+
+def test_finstate_rows_to_facts_shape_and_ids():
+    facts = finstate_rows_to_facts(
+        _sample_rows(), corp_code="00126380", entity_name="삼성전자",
+        fiscal_year=2023, period_type="FY", consolidated=True,
+        filing_date="2024-03-12", source_filing_id="kr:xxx", is_amendment=False,
+        period_start="2023-01-01", period_end="2023-12-31",
+    )
+    assert list(facts.columns) == FACT_COLUMNS
+    validate_fact_frame(facts)
+    assert (facts["market"] == "kr").all()
+    assert (facts["accounting_standard"] == "K-IFRS").all()
+    assert (facts["currency"] == "KRW").all()
+    # amounts parsed from comma strings to float won
+    rev = facts[facts["concept"] == "ifrs-full_Revenue"]["value"].iloc[0]
+    assert rev == 258935494000000.0
+
+
+def test_nonstandard_account_id_uses_account_nm_fallback():
+    facts = finstate_rows_to_facts(
+        _sample_rows(), corp_code="00126380", entity_name="삼성전자",
+        fiscal_year=2023, period_type="FY", consolidated=True,
+        filing_date="2024-03-12", source_filing_id="kr:xxx", is_amendment=False,
+        period_start="2023-01-01", period_end="2023-12-31",
+    )
+    # non-standard row keeps a usable concept: the Korean account_nm, prefixed.
+    op = facts[facts["concept"] == "krname:영업이익"]
+    assert len(op) == 1
+
+
+def _meta():
+    return dict(corp_code="00126380", entity_name="삼성전자", fiscal_year=2023,
+                period_type="FY", consolidated=True, filing_date="2024-03-12",
+                source_filing_id="kr:xxx", is_amendment=False,
+                period_start="2023-01-01", period_end="2023-12-31")
+
+
+def test_cis_rows_dropped_when_is_present():
+    # Filer reports BOTH an IS and a CIS: CIS rows must be dropped, otherwise
+    # comprehensive-income lines would shadow/duplicate the income statement.
+    rows = [
+        {"sj_div": "IS", "account_id": "ifrs-full_Revenue", "account_nm": "수익",
+         "thstrm_amount": "100", "currency": "KRW"},
+        {"sj_div": "CIS", "account_id": "ifrs-full_ComprehensiveIncome",
+         "account_nm": "총포괄손익", "thstrm_amount": "90", "currency": "KRW"},
+    ]
+    facts = finstate_rows_to_facts(rows, **_meta())
+    assert set(facts["concept"]) == {"ifrs-full_Revenue"}
+
+
+def test_cis_rows_become_is_when_is_absent():
+    # Some K-IFRS filers report income ONLY via the comprehensive-income
+    # statement: CIS is then mapped to IS-equivalent facts (spec).
+    rows = [
+        {"sj_div": "CIS", "account_id": "ifrs-full_Revenue", "account_nm": "수익",
+         "thstrm_amount": "100", "currency": "KRW"},
+    ]
+    facts = finstate_rows_to_facts(rows, **_meta())
+    assert len(facts) == 1
+    assert facts["stmt"].iloc[0] == "IS"

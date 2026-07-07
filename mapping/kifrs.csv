@@ -1,0 +1,7 @@
+taxonomy,native_concept,canonical_field,priority,weight
+kifrs,ifrs-full_Revenue,Revenue,1,1
+kifrs,ifrs-full_RevenueFromContractsWithCustomers,Revenue,2,1
+kifrs,ifrs-full_Assets,TotalAssets,1,1
+kifrs,ifrs-full_Equity,Equity,1,1
+kifrs,ifrs-full_Liabilities,TotalLiabilities,1,1
+kifrs,krname:영업이익,OperatingIncome,1,1
