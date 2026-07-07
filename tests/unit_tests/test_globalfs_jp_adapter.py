@@ -67,3 +67,48 @@ def test_raw_facts_to_facts_empty_when_all_comparatives_filtered():
     )
     assert list(facts.columns) == FACT_COLUMNS
     assert len(facts) == 0
+
+
+@pytest.mark.live
+def test_jp_live_raw_facts_context_and_scaling():
+    """Spec 'verify early' check for JP (run manually — needs EDINET_API_KEY).
+
+    Confirms two open items against a fetched Toyota annual securities report:
+    (1) `raw_facts` is populated and every fact carries a resolvable XBRL context
+    identifier (the bag Task 12c resolves to own-period start/end), and
+    (2) NetSales lands at the expected magnitude (~4.5e13 JPY for a recent FY),
+    proving edinet-tools returns values already scaled to full yen (EDINET's CSV
+    export is pre-scaled, so no `decimals` re-scaling is needed on our side).
+
+    DEVIATION FROM PLAN: the plan asked to assert `raw_facts` entries expose a
+    non-null `context_end`. The installed edinet-tools (0.7.1) `Fact` dataclass
+    exposes `element_id, context_id, value, unit_id` — there is NO `context_end`
+    on a Fact; the period is encoded in the `context_id` string (e.g.
+    'CurrentYearDuration'). This test asserts non-null `context_id` instead and
+    is precisely the surfaced result of the spec's verify-early item: Task 12c's
+    fetch must resolve context_id -> start/end dates before feeding
+    raw_facts_to_facts.
+
+    Deselected by the `live` marker (pytest.ini `-m "not live"`) when no key.
+    """
+    import os
+
+    os.environ["EDINET_API_KEY"]  # fail fast if the key is not configured
+    import edinet_tools as e
+
+    # Discover Toyota's (ticker 7203) most recent annual Securities Report
+    # (doc type code '120'); widen the window to span an annual filing.
+    client = e.EdinetClient()
+    filings = client.get_company_filings("7203", days_back=400, doc_types=["120"])
+    assert filings, "no Securities Report (120) found for Toyota in the window"
+    doc_id = filings[0]["docID"]
+
+    report = e.fetch_and_parse(doc_id, "120")
+
+    # (1) raw_facts populated and every fact carries a context identifier.
+    assert report.raw_facts, "raw_facts is empty"
+    assert all(f.context_id for f in report.raw_facts)
+
+    # (2) NetSales magnitude proves values are already full-yen scaled.
+    assert report.net_sales is not None
+    assert 1e13 < float(report.net_sales) < 1e14
