@@ -10,20 +10,37 @@ when the SDK is importable.
 """
 from __future__ import annotations
 
+import pandas as pd
+
 from src.globalfs import query
 
 # The two read-only tools. Defined as plain functions first so tool_names()
 # and the implementations are available even when the mcp SDK is absent.
 
 
+def _records(df: pd.DataFrame) -> list[dict]:
+    """DataFrame -> JSON-safe records.
+
+    to_dict("records") preserves float NaN/pd.NA, which json.dumps emits as
+    bare `NaN` — invalid JSON per RFC 8259, so strict MCP clients reject the
+    whole response. Nearly every real entity has absent canonical fields, so
+    sanitize: NA -> None, numpy scalars -> Python natives.
+    """
+    safe = df.astype(object).where(df.notna(), None)
+    return [
+        {k: (v.item() if hasattr(v, "item") else v) for k, v in rec.items()}
+        for rec in safe.to_dict("records")
+    ]
+
+
 def get_financials(company: str, market: str, years=None) -> list[dict]:
     """Return one entity's canonical rows (match entity_id or name substring)."""
-    return query.get_financials(company, market, years).to_dict("records")
+    return _records(query.get_financials(company, market, years))
 
 
 def screen(filters: dict) -> list[dict]:
     """Filter the canonical table with the DSL {col__gte/lte/gt/lt: value}."""
-    return query.screen(filters).to_dict("records")
+    return _records(query.screen(filters))
 
 
 _TOOLS = [get_financials, screen]

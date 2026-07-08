@@ -29,16 +29,36 @@ _OPS = {
 
 
 def _load() -> pd.DataFrame:
-    return storage.read_parquet(storage.canonical_path())
+    path = storage.canonical_path()
+    if not path.exists():
+        raise FileNotFoundError(
+            f"no canonical dataset at {path} — run `python -m src.globalfs map` first")
+    return storage.read_parquet(path)
 
 
 def get_financials(company: str, market: str, years=None) -> pd.DataFrame:
-    """Canonical rows for one entity (match on entity_id OR name substring)."""
+    """Canonical rows for one entity (match on entity_id OR name substring).
+
+    An exact entity_id match wins outright; otherwise the name substring must
+    resolve to exactly one entity — an ambiguous match raises with the list of
+    candidates rather than silently concatenating mixed companies.
+    """
+    if not str(company).strip():
+        raise ValueError("company must be a non-empty entity_id or name substring")
     df = _load()
     df = df[df["market"] == market]
-    mask = (df["entity_id"].astype(str) == str(company)) | \
-        df["entity_name"].str.contains(str(company), case=False, na=False)
-    df = df[mask]
+    exact = df[df["entity_id"].astype(str) == str(company)]
+    if not exact.empty:
+        df = exact
+    else:
+        df = df[df["entity_name"].str.contains(str(company), case=False, na=False)]
+        matches = sorted({(str(i), str(n))
+                          for i, n in zip(df["entity_id"], df["entity_name"])})
+        if len(matches) > 1:
+            listing = "; ".join(f"{i} ({n})" for i, n in matches)
+            raise ValueError(
+                f"company {company!r} matches multiple entities: {listing} "
+                f"— pass an entity_id to disambiguate")
     if years:
         df = df[df["fiscal_year"].isin(list(years))]
     return df.reset_index(drop=True)
@@ -48,11 +68,23 @@ def screen(filters: dict) -> pd.DataFrame:
     """Filter the canonical table with the filter DSL. Returns matching rows."""
     df = _load()
     for key, val in filters.items():
+        # NOTE: `__` is reserved by the DSL — a hypothetical literal column
+        # named `foo__bar` is unreachable for equality (rsplit always parses
+        # the suffix as an op).
         if "__" in key:
             col, op = key.rsplit("__", 1)
-            df = df[_OPS[op](df[col], val)]
+            if op not in _OPS:
+                raise ValueError(
+                    f"unknown filter op {op!r} in {key!r}; "
+                    f"valid ops: gte, lte, gt, lt")
         else:
-            df = df[df[key] == val]
+            col, op = key, None
+        if col not in df.columns:
+            raise ValueError(
+                f"unknown column {col!r} in filter {key!r}; valid columns are "
+                f"the canonical fields (mapping.CANONICAL_FIELDS) plus the "
+                f"key/metadata columns of canonical/all.parquet")
+        df = df[_OPS[op](df[col], val)] if op else df[df[col] == val]
     return df.reset_index(drop=True)
 
 
@@ -109,6 +141,15 @@ def discrete_quarters(df: pd.DataFrame) -> pd.DataFrame:
              ("Q3d", "Q3", "HY"), ("Q4d", "FY", "Q3")]
     rows = []
     for key, g in df.groupby(keys):
+        # Dedup duplicate period_type rows (amendments/refilings) BEFORE
+        # differencing, or Q3d/Q4d could mix values from different filings.
+        # Policy: latest filing_date wins (matches mapping.py's canonical
+        # dedup; nulls sort lowest); without a filing_date column, keep the
+        # last row in frame order. The stable ascending sort makes the dict
+        # comprehension's keep-last implement both.
+        if "filing_date" in g.columns:
+            g = g.sort_values("filing_date", key=lambda s: s.fillna(""),
+                              kind="stable")
         by_pt = {r["period_type"]: r for _, r in g.iterrows()}
         for name, hi, lo in pairs:
             if hi not in by_pt or (lo is not None and lo not in by_pt):
@@ -136,6 +177,10 @@ def to_currency(df: pd.DataFrame, target: str,
     out = df.copy()
     for i, row in out.iterrows():
         src = row["currency"]
+        if pd.isna(src):
+            # Unknown source currency: leave the row unconverted (and do NOT
+            # stamp it with `target`) rather than failing the whole batch.
+            continue
         for c in _BS_FIELDS:
             if c in out.columns and pd.notna(row[c]):
                 out.at[i, c] = fx.convert(
