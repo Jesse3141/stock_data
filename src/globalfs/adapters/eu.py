@@ -73,17 +73,29 @@ def _inclusive_end(s: str) -> str:
 
 
 def _end_matches(fact_end: str, own_end: str) -> bool:
-    """Do two end boundaries denote the same period end?
+    """Do two end boundaries denote the same INCLUSIVE period end?
 
-    Producers disagree: canonical OIM writes end-exclusive midnights
-    ('2024-01-01T00:00:00' for a Dec-31 close), others write inclusive bare
-    dates ('2023-12-31') or same-day timestamps ('2023-12-31T00:00:00').
-    Match when either the literal date parts or the inclusive readings
-    coincide — covers every producer pairing without over-matching a
-    genuinely different date (both readings then differ).
+    Both sides are reduced to one inclusive calendar date via _inclusive_end and
+    compared. That single rule reconciles the three producer conventions we see:
+
+      * canonical OIM end-EXCLUSIVE midnight ('2024-01-01T00:00:00'): the year
+        ends AT that instant, so the inclusive close is the previous day
+        (2023-12-31). This is what the real filings.xbrl.org payloads emit
+        (recorded ASML FY2023).
+      * bare inclusive date ('2023-12-31'): read as-is.
+      * same-day END-OF-DAY timestamp ('2023-12-31T23:59:59'): the date part is
+        the inclusive close (non-midnight times are read literally).
+
+    A midnight timestamp ('...T00:00:00') is deliberately interpreted
+    EXCLUSIVELY ONLY — it never falls through to a bare date-part compare. What
+    this COSTS: the (unattested) producer who emits a midnight timestamp meaning
+    the SAME calendar day is now read as the day before and dropped. What it
+    PROTECTS: the canonical exclusive-midnight producers — the only ones seen in
+    real payloads — from a silent wrong-by-one-day acceptance. Concretely
+    '2023-12-31T00:00:00' no longer matches own_end '2023-12-31' (it denotes the
+    close of Dec-30), while '2024-01-01T00:00:00' correctly does.
     """
-    return (_datepart(fact_end) == _datepart(own_end)
-            or _inclusive_end(fact_end) == _inclusive_end(own_end))
+    return _inclusive_end(fact_end) == _inclusive_end(own_end)
 
 
 def _value(v) -> float | None:
@@ -317,7 +329,13 @@ class EUAdapter(Adapter):
                 oim = json.loads(resp.read())
             cache.write_text(json.dumps(oim))
 
-        own_instant = str(f.last_end_date)
+        # Correctness guard (Finding 2): every emitted date and the fiscal_year
+        # attribution below assume own_instant is the INCLUSIVE calendar close
+        # (2023-12-31), not the OIM end-exclusive boundary (2024-01-01T00:00:00).
+        # Normalize (not raise) — _inclusive_end is a no-op on a bare inclusive
+        # date, so a well-behaved API is unaffected, while a stray exclusive
+        # midnight boundary is pulled back one day instead of emitting late.
+        own_instant = _inclusive_end(str(f.last_end_date))
         own_duration = self._infer_own_duration(oim, own_instant)
         lei = f.entity.identifier
         ds = own_duration.split("/")[0]

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from src.globalfs.adapters.eu import xbrl_json_to_facts
+from src.globalfs.adapters.eu import _end_matches, xbrl_json_to_facts
 from src.globalfs.schema import FACT_COLUMNS, validate_fact_frame
 
 FIX = Path(__file__).parent.parent / "fixtures" / "globalfs" / "eu_xbrljson_sample.json"
@@ -179,12 +179,14 @@ def test_missing_concept_fact_skipped():
 
 
 def test_datetime_instant_period_matches_and_emits_bare_date():
-    # Fix 1a: OIM permits dateTime instants. "2023-12-31T00:00:00" must match
-    # own_instant "2023-12-31" (exact-string compare would silently drop ALL
-    # BS facts), and the emitted period_end must be the bare date.
+    # Fix 1a: OIM permits dateTime instants. A same-day END-OF-DAY timestamp
+    # "2023-12-31T23:59:59" must match own_instant "2023-12-31" (exact-string
+    # compare would silently drop ALL BS facts), and the emitted period_end must
+    # be the bare date. (A midnight "...T00:00:00" is now read exclusively — see
+    # test_end_matches_midnight_timestamp_is_interpreted_exclusively.)
     oim = {"facts": {
         "a": {"dimensions": {"concept": "ifrs-full:Assets", "entity": "e",
-                             "period": "2023-12-31T00:00:00",
+                             "period": "2023-12-31T23:59:59",
                              "unit": "iso4217:EUR"},
               "value": "70000000000"},
     }}
@@ -196,10 +198,13 @@ def test_datetime_instant_period_matches_and_emits_bare_date():
 
 def test_datetime_duration_period_matches_and_emits_bare_dates():
     # Fix 1b: dateTime boundaries on a duration must match the bare-date
-    # own_duration, and emitted period_start/period_end are bare dates.
+    # own_duration, and emitted period_start/period_end are bare dates. Start is
+    # a midnight timestamp (midnight STARTS a day, date-part matched); end is a
+    # same-day END-OF-DAY timestamp (non-midnight -> date-part matched). Canonical
+    # end-exclusive midnights are covered separately below.
     oim = {"facts": {
         "r": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
-                             "period": "2023-01-01T00:00:00/2023-12-31T00:00:00",
+                             "period": "2023-01-01T00:00:00/2023-12-31T23:59:59",
                              "unit": "iso4217:EUR"},
               "value": "100"},
     }}
@@ -207,6 +212,24 @@ def test_datetime_duration_period_matches_and_emits_bare_dates():
     assert set(facts["concept"]) == {"ifrs-full:Revenue"}
     assert facts["period_start"].iloc[0] == "2023-01-01"
     assert facts["period_end"].iloc[0] == "2023-12-31"
+
+
+def test_end_matches_midnight_timestamp_is_interpreted_exclusively():
+    # Finding 1: a midnight timestamp ('...T00:00:00') strongly implies the
+    # canonical end-EXCLUSIVE convention, so it is read exclusively ONLY (the
+    # close of the PREVIOUS day) and never via a date-part compare.
+    #
+    # Wrong-by-one over-match that the old datepart branch allowed: under the
+    # exclusive convention '2023-12-31T00:00:00' denotes the close of Dec-30,
+    # so it must NOT match own_end '2023-12-31'.
+    assert _end_matches("2023-12-31T00:00:00", "2023-12-31") is False
+    # Canonical FY2023: the year closes at 2024-01-01T00:00:00, inclusive
+    # Dec-31 -> matches (this is what the real ASML payload emits).
+    assert _end_matches("2024-01-01T00:00:00", "2023-12-31") is True
+    # Bare inclusive date matches itself.
+    assert _end_matches("2023-12-31", "2023-12-31") is True
+    # Same-day END-OF-DAY (non-midnight) timestamp keeps date-part matching.
+    assert _end_matches("2023-12-31T23:59:59", "2023-12-31") is True
 
 
 def test_datetime_period_with_different_date_still_dropped():
@@ -414,6 +437,81 @@ def test_newer_dedup_is_fully_deterministic():
     a, b = f("2024-01-01", "en", "2"), f("2024-01-01", "en", "1")
     assert newer(a, b)
     assert not newer(b, a)
+
+
+# --- Finding 2: fetch()'s own_instant derivation (period-end correctness) ---
+# The golden/live tests hand in own_instant, so fetch()'s live derivation from
+# a Filing's last_end_date was previously unverified. These drive the real
+# fetch() path with a stubbed Filing (download boundary stubbed by pre-seeding
+# the JSON cache and pointing raw_dir at tmp_path, as the live test stubs xf).
+
+# Canonical end-EXCLUSIVE FY2023 payload (as real filings.xbrl.org emits):
+# duration ends and the BS instant are both 2024-01-01T00:00:00.
+_CANON_FY2023_OIM = {"facts": {
+    "rev": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                           "period": "2023-01-01T00:00:00/2024-01-01T00:00:00",
+                           "unit": "iso4217:EUR"}, "value": "27558500000"},
+    "assets": {"dimensions": {"concept": "ifrs-full:Assets", "entity": "e",
+                              "period": "2024-01-01T00:00:00",
+                              "unit": "iso4217:EUR"}, "value": "43078600000"},
+}}
+
+
+class _StubFiling:
+    """Minimal xbrl-filings-api Filing surface that fetch() reads."""
+
+    def __init__(self, last_end_date):
+        from types import SimpleNamespace
+        self.filing_index = "eu_test/001"
+        self.json_url = "http://unused.invalid/x.json"  # never hit (cache seeded)
+        self.last_end_date = last_end_date
+        self.processed_time = "2024-02-27T10:00:00"
+        self.entity = SimpleNamespace(identifier="LEI123", name="Test Co")
+
+
+def _seed_fetch(monkeypatch, tmp_path, oim):
+    """Point raw_dir at tmp_path and pre-seed the JSON cache so fetch() reads
+    from disk instead of the network (mirrors the live test's boundary stub)."""
+    import src.globalfs.storage as storage
+    monkeypatch.setattr(storage, "raw_dir", lambda market: tmp_path)
+    (tmp_path / "eu_test_001.json").write_text(json.dumps(oim), encoding="utf-8")
+
+
+def test_fetch_derives_inclusive_period_end_from_live_last_end_date(
+        monkeypatch, tmp_path):
+    # Finding 2 (correctness): a real Filing exposes last_end_date as the
+    # INCLUSIVE calendar date (datetime.date(2023,12,31)). fetch() must carry
+    # that through so the emitted BS period_end is the bare inclusive date and
+    # fiscal_year is attributed to 2023 — even though the canonical payload
+    # tags everything at the end-exclusive 2024-01-01T00:00:00 boundary.
+    import datetime
+    from src.globalfs.adapters.eu import EUAdapter
+    _seed_fetch(monkeypatch, tmp_path, _CANON_FY2023_OIM)
+    oim, meta = EUAdapter().fetch(_StubFiling(datetime.date(2023, 12, 31)))
+    assert meta["own_instant"] == "2023-12-31"
+    assert meta["own_duration"] == "2023-01-01/2023-12-31"
+    assert meta["fiscal_year"] == 2023
+    facts = xbrl_json_to_facts(oim, **meta)
+    bs = facts[facts["concept"] == "ifrs-full:Assets"]
+    assert bs["period_end"].iloc[0] == "2023-12-31"
+
+
+def test_fetch_normalizes_exclusive_boundary_last_end_date(
+        monkeypatch, tmp_path):
+    # Finding 2 (guard): if the API ever handed fetch() the EXCLUSIVE boundary
+    # (a midnight timestamp '2024-01-01T00:00:00') instead of the inclusive
+    # date, facts would still match but period_end would emit one day late and
+    # fiscal_year could shift — silent corruption. The runtime guard normalizes
+    # own_instant via _inclusive_end, so the exclusive boundary is pulled back
+    # to the inclusive Dec-31 close before any date is emitted.
+    from src.globalfs.adapters.eu import EUAdapter
+    _seed_fetch(monkeypatch, tmp_path, _CANON_FY2023_OIM)
+    oim, meta = EUAdapter().fetch(_StubFiling("2024-01-01T00:00:00"))
+    assert meta["own_instant"] == "2023-12-31"
+    assert meta["fiscal_year"] == 2023
+    facts = xbrl_json_to_facts(oim, **meta)
+    bs = facts[facts["concept"] == "ifrs-full:Assets"]
+    assert bs["period_end"].iloc[0] == "2023-12-31"
 
 
 # SAP SE Legal Entity Identifier on filings.xbrl.org. If discovery returns no
