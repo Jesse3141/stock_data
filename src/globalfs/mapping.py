@@ -13,6 +13,7 @@ arithmetic live ONLY in DERIVATIONS below, never in the CSV.
 """
 from __future__ import annotations
 
+import re
 import warnings
 from pathlib import Path
 
@@ -257,6 +258,30 @@ _TAXONOMY_FOR_STANDARD = {
 _KEY = ["market", "entity_id", "fiscal_year", "period_type", "consolidated"]
 _META_CARRY = ["entity_name", "currency", "market", "accounting_standard"]
 
+# A reporting currency is an ISO-4217-style bare 3-letter code (USD, EUR, KRW).
+# Non-monetary XBRL units the adapters stamp into the fact-level `currency`
+# column — 'shares', 'pure', or compound units like 'USD/shares' — must NEVER
+# become a canonical row's currency, or query.to_currency() breaks on that row.
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+
+
+def _pick_currency(g: pd.DataFrame):
+    """Pick a real reporting currency for a fact group, ignoring non-currency uoms.
+
+    The fact-level `currency` column holds the native unit-of-measure, which for
+    non-monetary facts (share counts, ratios) is 'shares'/'pure'/'USD/shares'.
+    Selecting `iloc[0]` blindly can therefore stamp e.g. currency='shares' when
+    the first fact happens to be a share count (real hit: Guardant Health FY2020).
+    Choose the first bare 3-letter code among the group's units; fall back to the
+    first raw unit only if the group has no monetary fact at all (degrade
+    gracefully rather than crash).
+    """
+    units = g["currency"].dropna().astype(str)
+    monetary = units[units.str.match(_CURRENCY_RE)]
+    if len(monetary):
+        return monetary.iloc[0]
+    return units.iloc[0] if len(units) else None
+
 
 def _taxonomy_for_group(g: pd.DataFrame) -> str:
     """Pick the mapping taxonomy for a fact group.
@@ -301,6 +326,7 @@ def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
         row.update(resolved)
         for c in _META_CARRY:
             row[c] = g[c].iloc[0]
+        row["currency"] = _pick_currency(g)  # never a non-currency uom
         row["source_filing_id"] = winner
         row["filing_date"] = latest if latest else None  # "" sentinel -> null
         row["period_start"] = g["period_start"].dropna().min()

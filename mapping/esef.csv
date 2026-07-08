@@ -1,6 +1,8 @@
 taxonomy,native_concept,canonical_field,priority,weight
 esef,ifrs-full:Revenue,Revenue,1,1
 esef,ifrs-full:RevenueFromContractsWithCustomers,Revenue,2,1
+esef,ifrs-full:RevenueAndOperatingIncome,Revenue,3,1
+esef,ifrs-full:TradingIncomeExpense,Revenue,4,1
 esef,ifrs-full:CostOfSales,CostOfRevenue,1,1
 esef,ifrs-full:GrossProfit,GrossProfit,1,1
 esef,ifrs-full:OperatingExpense,OperatingExpenses,1,1

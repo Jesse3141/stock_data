@@ -71,6 +71,37 @@ def test_resolve_fields_falls_through_to_lower_priority():
     assert resolved["Revenue"] == 250.0
 
 
+def test_esef_revenue_from_net_trading_income():
+    # Market-makers (Flow Traders N.V.) report no ifrs-full:Revenue; the top line
+    # is net trading income ifrs-full:TradingIncomeExpense. It must map to Revenue
+    # so query.to_currency and coverage see a value (real hit: FY2021).
+    facts = _facts([_base("ifrs-full:TradingIncomeExpense", 384041000.0)])
+    resolved = mapping.resolve_fields(facts, "esef")
+    assert resolved["Revenue"] == 384041000.0
+
+
+def test_esef_revenue_prefers_total_income_over_trading_income():
+    # When both are reported (FY2022) the true top line ifrs-full:RevenueAndOperatingIncome
+    # (net trading income + other gains/losses) wins over TradingIncomeExpense.
+    facts = _facts([
+        _base("ifrs-full:TradingIncomeExpense", 460191000.0),
+        _base("ifrs-full:RevenueAndOperatingIncome", 458673000.0),
+    ])
+    resolved = mapping.resolve_fields(facts, "esef")
+    assert resolved["Revenue"] == 458673000.0
+
+
+def test_esef_revenue_prefers_standard_revenue_over_trading_income():
+    # A normal ESEF filer that DOES report ifrs-full:Revenue keeps it (prio 1);
+    # the trading-income fallbacks never override the standard top line.
+    facts = _facts([
+        _base("ifrs-full:Revenue", 1000.0),
+        _base("ifrs-full:TradingIncomeExpense", 42.0),
+    ])
+    resolved = mapping.resolve_fields(facts, "esef")
+    assert resolved["Revenue"] == 1000.0
+
+
 def test_resolve_fields_applies_weight_sign_flip():
     facts = _facts([_base("PaymentsToAcquirePropertyPlantAndEquipment", 40.0, stmt="CF")])
     resolved = mapping.resolve_fields(facts, "us_gaap")
@@ -193,6 +224,19 @@ def test_map_facts_dedup_latest_filing_wins_whole_row():
     assert canon.iloc[0]["Revenue"] == 111.0     # amended value
     assert canon.iloc[0]["TotalAssets"] == 555.0  # from SAME amended filing
     assert canon.iloc[0]["source_filing_id"] == "us:f2"
+
+
+def test_map_facts_currency_ignores_non_currency_uom():
+    # The FIRST fact in the group carries a non-currency uom ('shares'). A naive
+    # iloc[0] picker would stamp currency='shares'; the canonical row must use
+    # the real monetary reporting currency (USD) of the monetary facts.
+    shares = _base("CommonStockSharesOutstanding", 1_000_000.0, stmt="BS")
+    shares["currency"] = "shares"
+    rev = _base("Revenues", 100.0)          # USD monetary
+    assets = _base("Assets", 500.0, stmt="BS")  # USD monetary
+    canon = mapping.map_facts_to_canonical(_facts([shares, rev, assets]))
+    assert len(canon) == 1
+    assert canon.iloc[0]["currency"] == "USD"
 
 
 def test_map_facts_separate_consolidated_are_distinct_rows():
