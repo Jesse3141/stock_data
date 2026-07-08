@@ -94,3 +94,9 @@ def test_to_currency_converts_bs_at_period_end_rate(tmp_path):
     assert out["TotalAssets"].iloc[0] == pytest.approx(1e9)   # period-end rate
     assert out["Revenue"].iloc[0] == pytest.approx(1e6)       # period-average
     assert out["currency"].iloc[0] == "EUR"
+
+
+def test_mcp_module_exposes_two_tools():
+    from src.globalfs import mcp_server
+    names = mcp_server.tool_names()
+    assert set(names) == {"get_financials", "screen"}
