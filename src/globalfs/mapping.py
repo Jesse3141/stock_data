@@ -202,11 +202,32 @@ def _derive_capex(r: dict, ctx: DerivationContext) -> None:
     _sum_components(r, ctx, "CapEx", _CAPEX_COMPONENTS, sign=-1)
 
 
+# Task 13 follow-up (real ASML FY2023 recording): ESEF filers commonly tag
+# ifrs-full:CurrentLiabilities + ifrs-full:NoncurrentLiabilities but NOT a
+# total ifrs-full:Liabilities (ASML does exactly this). Without the total,
+# AssetsEqLiabEquity_cat can never bucket. Unlike the sibling sums above, a
+# DIRECTLY-reported total is authoritative and wins over the arithmetic, and
+# BOTH components must be present — a lone CurrentLiabilities is not a total.
+_TOTAL_LIABILITIES_COMPONENTS: dict[str, list[str]] = {
+    "esef": ["ifrs-full:CurrentLiabilities", "ifrs-full:NoncurrentLiabilities"],
+}
+
+
+def _derive_total_liabilities(r: dict, ctx: DerivationContext) -> None:
+    if pd.notna(r["TotalLiabilities"]):
+        return
+    comps = _TOTAL_LIABILITIES_COMPONENTS.get(ctx.taxonomy or "", [])
+    vals = [ctx.native(c) for c in comps]
+    if comps and all(pd.notna(v) for v in vals):
+        r["TotalLiabilities"] = float(sum(vals))
+
+
 # Rules run top-to-bottom; order matters (sums before GrossProfit before
 # OperatingIncome, since later arithmetic may consume summed fields).
 DERIVATIONS = [
     _derive_short_term_debt,
     _derive_capex,
+    _derive_total_liabilities,
     _derive_gross_profit,
     _derive_operating_income,
 ]

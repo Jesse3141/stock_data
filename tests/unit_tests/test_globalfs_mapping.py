@@ -127,6 +127,41 @@ def test_sibling_sum_single_component_keeps_csv_pick():
     assert out["ShortTermDebt"] == 30.0  # only one component -> CSV pick stands
 
 
+def test_derive_total_liabilities_from_current_plus_noncurrent_esef():
+    # Task 13 follow-up (real ASML FY2023 recording): ESEF filers commonly tag
+    # ifrs-full:CurrentLiabilities + ifrs-full:NoncurrentLiabilities but NOT a
+    # total ifrs-full:Liabilities. Without the total the balance check can
+    # never bucket. Both components present -> derive the total.
+    facts = _facts([
+        _base("ifrs-full:CurrentLiabilities", 16273.7, stmt="BS"),
+        _base("ifrs-full:NoncurrentLiabilities", 10595.4, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "esef")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="esef")
+    assert out["TotalLiabilities"] == pytest.approx(26869.1)
+
+
+def test_derive_total_liabilities_requires_both_components():
+    # A lone CurrentLiabilities is NOT a total; the derivation must not fire.
+    facts = _facts([_base("ifrs-full:CurrentLiabilities", 16273.7, stmt="BS")])
+    resolved = mapping.resolve_fields(facts, "esef")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="esef")
+    assert pd.isna(out["TotalLiabilities"])
+
+
+def test_derive_total_liabilities_does_not_overwrite_reported_total():
+    # A directly-reported ifrs-full:Liabilities is authoritative and must win
+    # over the arithmetic (unlike sibling sums, which beat single picks).
+    facts = _facts([
+        _base("ifrs-full:Liabilities", 26900.0, stmt="BS"),
+        _base("ifrs-full:CurrentLiabilities", 16273.7, stmt="BS"),
+        _base("ifrs-full:NoncurrentLiabilities", 10595.4, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "esef")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="esef")
+    assert out["TotalLiabilities"] == 26900.0
+
+
 def test_map_facts_to_canonical_one_row_per_key():
     facts = _facts([
         _base("Revenues", 100.0),

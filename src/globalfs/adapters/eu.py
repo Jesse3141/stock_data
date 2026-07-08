@@ -54,10 +54,36 @@ def _datepart(s: str) -> str:
     return s.split("T")[0]
 
 
-def _dur_dates(duration: str) -> tuple[str, str]:
-    """'start/end' (either side possibly dateTime) -> (bare_start, bare_end)."""
-    start, end = duration.split("/", 1)
-    return _datepart(start), _datepart(end)
+def _inclusive_end(s: str) -> str:
+    """Inclusive calendar date of an OIM end boundary or instant.
+
+    REAL filings.xbrl.org payloads (xbrl:canonicalValues; recorded ASML
+    FY2023) use end-EXCLUSIVE midnights: FY2023's closing instant is
+    '2024-01-01T00:00:00' — the moment the year ends. Its inclusive
+    balance-sheet date is the PREVIOUS day (2023-12-31). Bare dates and
+    non-midnight times read as-is (inclusive).
+    """
+    if "T" in s:
+        date, time = s.split("T", 1)
+        if time.rstrip("Z") in ("00:00:00", "00:00", "00:00:00.000"):
+            import datetime as dt
+            return (dt.date.fromisoformat(date) - dt.timedelta(days=1)).isoformat()
+        return date
+    return s
+
+
+def _end_matches(fact_end: str, own_end: str) -> bool:
+    """Do two end boundaries denote the same period end?
+
+    Producers disagree: canonical OIM writes end-exclusive midnights
+    ('2024-01-01T00:00:00' for a Dec-31 close), others write inclusive bare
+    dates ('2023-12-31') or same-day timestamps ('2023-12-31T00:00:00').
+    Match when either the literal date parts or the inclusive readings
+    coincide — covers every producer pairing without over-matching a
+    genuinely different date (both readings then differ).
+    """
+    return (_datepart(fact_end) == _datepart(own_end)
+            or _inclusive_end(fact_end) == _inclusive_end(own_end))
 
 
 def _value(v) -> float | None:
@@ -112,18 +138,25 @@ def xbrl_json_to_facts(oim: dict, *, entity_id, entity_name, fiscal_year,
         period = dims.get("period", "")
         is_duration = "/" in period
         if is_duration:
-            # Fix 1: compare on time-stripped boundaries (both sides) so OIM
-            # dateTime periods still match a bare-date own_duration.
-            ps, pe = _dur_dates(period)
-            if (ps, pe) != _dur_dates(own_duration):
+            # Boundary-tolerant own-period match (see _end_matches): starts
+            # compare on date parts (midnight STARTS a day), ends via
+            # _end_matches (canonical end-exclusive vs inclusive producers).
+            f_start, f_end = period.split("/", 1)
+            o_start, o_end = own_duration.split("/", 1)
+            if (_datepart(f_start) != _datepart(o_start)
+                    or not _end_matches(f_end, o_end)):
                 continue
             stmt = _classify_stmt(concept)          # IS/CF for duration facts
+            # Emit the OWN period's inclusive bare dates: a canonical fact's
+            # literal end date part ('2024-01-01') is NOT the statement date.
+            ps = _datepart(o_start)
+            pe = _inclusive_end(o_end)
         else:
-            pe = _datepart(period)
-            if pe != _datepart(own_instant):
+            if not _end_matches(period, own_instant):
                 continue
             stmt = "BS"                              # instant facts are BS
             ps = None
+            pe = _inclusive_end(own_instant)
         val = _value(fact.get("value"))
         if val is None:
             continue  # Hardening 2: missing/unparseable/non-finite -> drop
@@ -200,7 +233,7 @@ class EUAdapter(Adapter):
         latest-filing_date dedup provides a second safety net.
         """
         import xbrl_filings_api as xf
-        from xbrl_filings_api import Filing, ScopeFlag
+        from xbrl_filings_api import ScopeFlag
         from src.globalfs import registry
 
         reg = (registry.load_universe_file(universe) if universe
@@ -220,16 +253,21 @@ class EUAdapter(Adapter):
         # Document this in the coverage-report interpretation; widen the date
         # list if such filers matter to a universe.
         #
-        # API NOTE (deviation from plan literal): xbrl-filings-api 1.0 keys
-        # filters/sort on the dotted query-attribute constants (Filing.*),
-        # takes `limit` (not `max_size`), and needs ScopeFlag.GET_ENTITY to
-        # populate f.entity. Verified against the installed package.
+        # API NOTE (review-driven fix of a live-breaking bug, 2026-07-08):
+        # the client's dotted constants (Filing.LAST_END_DATE ==
+        # 'attributes.period_end', Filing.PROCESSED_TIME ==
+        # 'attributes.processed') are REJECTED by the live server with
+        # APIError "FilingSchema has no attribute attributes" (reproduced
+        # twice). PLAIN data-attribute names — filter key 'last_end_date',
+        # sort '-processed' — verified working live the same day (returned
+        # real filings, no error). xbrl-filings-api 1.0 still takes `limit`
+        # (not `max_size`) and needs ScopeFlag.GET_ENTITY for f.entity.
         for year in range(start, end + 1):
             filings = xf.get_filings(
-                filters={Filing.LAST_END_DATE: [f"{year}-{m:02d}-{d:02d}"
-                                                for m, d in [(12, 31), (3, 31),
-                                                             (6, 30), (9, 30)]]},
-                sort="-" + Filing.PROCESSED_TIME, limit=xf.NO_LIMIT,
+                filters={"last_end_date": [f"{year}-{m:02d}-{d:02d}"
+                                           for m, d in [(12, 31), (3, 31),
+                                                        (6, 30), (9, 30)]]},
+                sort="-processed", limit=xf.NO_LIMIT,
                 flags=ScopeFlag.GET_ENTITY,
             )
             for f in filings:
@@ -298,15 +336,27 @@ class EUAdapter(Adapter):
         """The filing's own reporting duration = the LONGEST default-context
         duration period ending at own_instant (comparative periods end a year
         earlier; segment periods are excluded by the default-context filter at
-        extract time, but excluding them here too keeps the inference clean)."""
+        extract time, but excluding them here too keeps the inference clean).
+
+        Ends are matched via _end_matches: canonical OIM durations end at the
+        end-exclusive midnight ('.../2024-01-01T00:00:00' for a Dec-31 close;
+        recorded ASML FY2023), which never string-matches a bare own_instant —
+        the old suffix compare fell back to a synthetic 12-month span for
+        EVERY real filing. Returns the bare INCLUSIVE 'start/end' form so
+        downstream matching, fiscal_year_for and the emitted period columns
+        all see plain dates.
+        """
         candidates = set()
         for fact in oim.get("facts", {}).values():
             dims = fact.get("dimensions", {})
             if not _is_default_context(dims):
                 continue
             period = dims.get("period", "")
-            if "/" in period and period.endswith("/" + own_instant.split("T")[0]):
-                candidates.add(period)
+            if "/" not in period:
+                continue
+            start, end = period.split("/", 1)
+            if _end_matches(end, own_instant):
+                candidates.add(f"{_datepart(start)}/{_inclusive_end(end)}")
         if not candidates:
             # 12-month fallback
             from src.globalfs.periods import full_year_span

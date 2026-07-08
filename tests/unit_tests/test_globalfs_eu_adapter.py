@@ -222,6 +222,126 @@ def test_datetime_period_with_different_date_still_dropped():
     assert len(facts) == 0
 
 
+# --- Canonical (end-exclusive) OIM periods — RED-FIRST from the real ASML ---
+# --- FY2023 recording (Task 13 follow-up); see commit body.               ---
+
+
+def test_canonical_end_exclusive_instant_matches_own_instant():
+    # REAL filings.xbrl.org payloads (xbrl:canonicalValues; recorded ASML
+    # FY2023) tag the Dec-31 balance sheet with instant 2024-01-01T00:00:00 —
+    # the end-EXCLUSIVE midnight at which FY2023 ends. Bare-date matching
+    # dropped EVERY BS fact of every real filing. Must match own_instant
+    # 2023-12-31 and emit the bare inclusive date.
+    oim = {"facts": {
+        "a": {"dimensions": {"concept": "ifrs-full:Assets", "entity": "e",
+                             "period": "2024-01-01T00:00:00",
+                             "unit": "iso4217:EUR"},
+              "value": "43078600000"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert set(facts["concept"]) == {"ifrs-full:Assets"}
+    assert facts["period_end"].iloc[0] == "2023-12-31"
+    assert facts["period_start"].isna().all()
+
+
+def test_canonical_end_exclusive_duration_matches_own_duration():
+    # FY2023 duration in canonical form: 2023-01-01T00:00:00/2024-01-01T00:00:00
+    # (recorded ASML FY2023). Must match bare own_duration and emit bare dates.
+    oim = {"facts": {
+        "r": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                             "period": "2023-01-01T00:00:00/2024-01-01T00:00:00",
+                             "unit": "iso4217:EUR"},
+              "value": "27558500000"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert set(facts["concept"]) == {"ifrs-full:Revenue"}
+    assert facts["period_start"].iloc[0] == "2023-01-01"
+    assert facts["period_end"].iloc[0] == "2023-12-31"
+
+
+def test_canonical_prior_year_duration_still_dropped():
+    # Normalization must not over-match: the canonical FY2022 comparative
+    # (2022-01-01T00:00:00/2023-01-01T00:00:00) is still dropped.
+    oim = {"facts": {
+        "r": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                             "period": "2022-01-01T00:00:00/2023-01-01T00:00:00",
+                             "unit": "iso4217:EUR"},
+              "value": "21173400000"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert len(facts) == 0
+
+
+def test_canonical_opening_instant_still_dropped():
+    # The opening balance instant 2023-01-01T00:00:00 (= 2022-12-31 inclusive)
+    # is the PRIOR year's closing BS and must not match own_instant 2023-12-31.
+    oim = {"facts": {
+        "a": {"dimensions": {"concept": "ifrs-full:Assets", "entity": "e",
+                             "period": "2023-01-01T00:00:00",
+                             "unit": "iso4217:EUR"},
+              "value": "36300000000"},
+    }}
+    facts = xbrl_json_to_facts(oim, **_kwargs())
+    assert len(facts) == 0
+
+
+def test_infer_own_duration_handles_canonical_periods():
+    # fetch() derives own_duration from the payload: with canonical periods
+    # no duration string-ends with '/2023-12-31', so the old inference fell
+    # back to a synthetic 12-month span for EVERY real filing. Must pick the
+    # longest duration ENDING at own_instant (inclusive reading) and return
+    # it in bare inclusive form. The reporting period here is 15 months (a
+    # real FYE-change case) so the 12-month fallback CANNOT fake a pass.
+    from src.globalfs.adapters.eu import EUAdapter
+    oim = {"facts": {
+        "fy": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                              "period": "2022-10-01T00:00:00/2024-01-01T00:00:00",
+                              "unit": "iso4217:EUR"}, "value": "1"},
+        "q4": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                              "period": "2023-10-01T00:00:00/2024-01-01T00:00:00",
+                              "unit": "iso4217:EUR"}, "value": "2"},
+        "prior": {"dimensions": {"concept": "ifrs-full:Revenue", "entity": "e",
+                                 "period": "2022-01-01T00:00:00/2023-01-01T00:00:00",
+                                 "unit": "iso4217:EUR"}, "value": "3"},
+    }}
+    assert EUAdapter._infer_own_duration(oim, "2023-12-31") == "2022-10-01/2023-12-31"
+
+
+def test_eu_list_filings_sends_plain_string_query_surface(monkeypatch, tmp_path):
+    # Live-breaking bug (review-driven fix): Filing.LAST_END_DATE /
+    # Filing.PROCESSED_TIME resolve to 'attributes.'-dotted names the live
+    # server rejects with APIError "FilingSchema has no attribute attributes"
+    # (reproduced twice, 2026-07-08). Plain data-attribute names
+    # ('last_end_date', sort '-processed') verified working live same day.
+    import pandas as pd
+    import xbrl_filings_api as xf
+    import src.globalfs.registry as registry
+
+    reg_path = tmp_path / "reg.csv"
+    registry.append_entities(pd.DataFrame([
+        {"global_id": "eu:724500Y6DUVHQD6OXN27", "market": "eu",
+         "local_id": "724500Y6DUVHQD6OXN27", "name": "ASML",
+         "ticker": "", "sector_code": "", "sector_scheme": ""},
+    ]), path=reg_path)
+    monkeypatch.setattr(registry, "DEFAULT_PATH", reg_path)
+
+    captured = []
+
+    def fake_get_filings(filters=None, sort=None, limit=None, flags=None):
+        captured.append((filters, sort))
+        return []
+
+    monkeypatch.setattr(xf, "get_filings", fake_get_filings)
+    from src.globalfs.adapters.eu import EUAdapter
+    list(EUAdapter().list_filings((2023, 2023)))
+    assert captured, "list_filings made no query"
+    for filters, sort in captured:
+        for key in filters:
+            assert "attributes." not in key, f"dotted filter key {key!r}"
+            assert key == "last_end_date"
+        assert sort == "-processed"
+
+
 def test_classify_stmt_cash_and_cash_equivalents_is_cf():
     # Fix 2: real IFRS CF concepts without 'CashFlow' in the name (e.g.
     # IncreaseDecreaseInCashAndCashEquivalents) must classify as CF, not IS.

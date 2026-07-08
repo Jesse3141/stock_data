@@ -7,21 +7,23 @@ PUBLISHED consolidated figures for the named fiscal year; each ``expected``
 carries the source line and magnitude so drift fails loudly.
 
 FIXTURE PROVENANCE (IMPORTANT):
-    All three fixtures are HAND-AUTHORED from the companies' published
-    consolidated annual-report figures, NOT recorded from the live APIs.
-    - KR (Samsung) / JP (Toyota): DART_API_KEY / EDINET_API_KEY were not
-      available in this environment, so recording was impossible.
-    - EU (SAP): filings.xbrl.org was network-reachable, but the installed
-      xbrl-filings-api client sends ``attributes.``-prefixed filter/sort
-      querystrings that the current server rejects
-      ("FilingSchema has no attribute attributes"), so discovery/recording is
-      blocked by an upstream API-shape change. Hand-authored for coherence.
-    Each fixture is shaped EXACTLY as its real API returns (KR: DART
-    finstate_all row dicts; JP: edinet-tools raw_facts dicts; EU: OIM
-    xBRL-JSON facts map). Balance sheets use the real published Assets =
-    Liabilities + Equity totals so ``AssetsEqLiabEquity_cat`` is 0.
-    OPEN ITEM (Task 14): validate the native CONCEPT names against real
-    recorded payloads and reconcile mapping/*.csv where they differ.
+    - EU/ASML (eu_asml_xbrljson_sample.json): REAL-RECORDED. Trimmed verbatim
+      from the filings.xbrl.org xBRL-JSON of filing
+      724500Y6DUVHQD6OXN27-2023-12-31-ESEF-NL-0 (ASML Holding N.V. FY2023,
+      English, processed 2024-02-20 14:35:12), downloaded 2026-07-08 via the
+      raw JSON:API. Native concept names in mapping/esef.csv were reconciled
+      against this payload.
+    - KR (Samsung) / JP (Toyota): HAND-AUTHORED from published consolidated
+      annual-report figures — DART_API_KEY / EDINET_API_KEY were not available
+      in this environment, so recording was impossible. Shaped exactly as the
+      real APIs return (KR: DART finstate_all row dicts; JP: edinet-tools
+      raw_facts dicts). Concept-name validation vs real payloads remains open.
+    - EU/SAP (eu_xbrljson_sample.json): HAND-AUTHORED — and unrecordable:
+      filings.xbrl.org hosts ZERO German filings (country=DE count 0;
+      Germany's OAM, the Unternehmensregister, does not allow automated
+      collection), so SAP SE has an entity record but no filings there.
+    Hand-authored balance sheets use the real published Assets = Liabilities
+    + Equity totals so ``AssetsEqLiabEquity_cat`` is 0.
 """
 import json
 import os
@@ -101,9 +103,41 @@ def _canon_from_eu_fixture():
 def test_golden_sap_fy2023_revenue_and_balance():
     row = _canon_from_eu_fixture()
     # SAP SE FY2023 consolidated (IFRS): total revenue EUR 31,207 million.
-    # LEI 529900D6BF99LW9R2E68 (verify against filings.xbrl.org record).
-    # Assets 68,331 = Liabilities 24,925 + Equity 43,406 (EUR million).
+    # LEI 529900D6BF99LW9R2E68. Assets 68,331 = Liabilities 24,925 + Equity
+    # 43,406 (EUR million). NO live variant exists: filings.xbrl.org hosts no
+    # German filings (see module docstring), so this fixture stays
+    # hand-authored permanently unless another EU source is added.
     assert row["Revenue"] == pytest.approx(31_207e6, rel=1e-6)
+    assert row["AssetsEqLiabEquity_cat"] <= 1
+
+
+# --------------------------------------------------------------------------- #
+# EU — ASML Holding N.V. FY2023 (ESEF / IFRS, consolidated) — REAL-RECORDED
+# --------------------------------------------------------------------------- #
+def _canon_from_asml_fixture():
+    from src.globalfs.adapters.eu import xbrl_json_to_facts
+    oim = json.loads(
+        (FIX / "eu_asml_xbrljson_sample.json").read_text(encoding="utf-8"))
+    facts = xbrl_json_to_facts(
+        oim, entity_id="724500Y6DUVHQD6OXN27", entity_name="ASML Holding N.V.",
+        fiscal_year=2023, filing_date="2024-02-20",
+        source_filing_id="eu:724500Y6DUVHQD6OXN27-2023-12-31-ESEF-NL-0",
+        is_amendment=False,
+        own_duration="2023-01-01/2023-12-31", own_instant="2023-12-31")
+    return mapping.map_facts_to_canonical(facts).iloc[0]
+
+
+def test_golden_asml_fy2023_revenue_and_balance():
+    row = _canon_from_asml_fixture()
+    # ASML Holding N.V. FY2023 consolidated (IFRS/ESEF). Fixture facts are
+    # VERBATIM from filings.xbrl.org filing
+    # 724500Y6DUVHQD6OXN27-2023-12-31-ESEF-NL-0 (processed 2024-02-20).
+    # Recorded ifrs-full:Revenue = 27,558,500,000 EUR — matches the published
+    # FY2023 total net sales of EUR 27,558.5 million exactly.
+    # Balance (recorded): Assets 43,078.6 = CurrentLiabilities 16,273.7
+    # + NoncurrentLiabilities 10,595.4 + Equity 16,209.5 (EUR million; ASML
+    # does not tag total ifrs-full:Liabilities — TotalLiabilities is derived).
+    assert row["Revenue"] == pytest.approx(27_558.5e6, rel=1e-6)
     assert row["AssetsEqLiabEquity_cat"] <= 1
 
 
@@ -129,30 +163,33 @@ def test_golden_samsung_live():
 
 
 @pytest.mark.live
-def test_golden_sap_live(tmp_path):
-    """SAP FY2023 straight from filings.xbrl.org (needs network).
+def test_golden_asml_live(tmp_path):
+    """ASML FY2023 straight from filings.xbrl.org (needs network).
 
-    NOTE: currently blocked upstream — the installed xbrl-filings-api client
-    sends ``attributes.``-prefixed filter/sort querystrings that the live
-    server rejects. Kept (deselected) so it starts passing once the client or
-    server is realigned; mirrors the existing EU live discovery test.
+    Replaces the former test_golden_sap_live: SAP SE is ABSENT from
+    filings.xbrl.org (no German filings at all — see module docstring), so a
+    SAP live golden can never pass. ASML (NL) is covered; discovery verified
+    live 2026-07-08. Uses PLAIN-STRING filter/sort keys: the client's
+    ``Filing.LAST_END_DATE``/``Filing.PROCESSED_TIME`` constants resolve to
+    ``attributes.``-dotted names the server rejects ("FilingSchema has no
+    attribute attributes"), while plain data-attribute names work.
     """
     import xbrl_filings_api as xf
-    from xbrl_filings_api import Filing, ScopeFlag
+    from xbrl_filings_api import ScopeFlag
     from src.globalfs.adapters.eu import EUAdapter
 
-    lei = "529900D6BF99LW9R2E68"
+    lei = "724500Y6DUVHQD6OXN27"
     filings = xf.get_filings(
-        filters={Filing.LAST_END_DATE: ["2023-12-31"]},
-        sort="-" + Filing.PROCESSED_TIME, limit=xf.NO_LIMIT,
+        filters={"last_end_date": "2023-12-31"},
+        sort="-processed", limit=xf.NO_LIMIT,
         flags=ScopeFlag.GET_ENTITY)
-    sap = [f for f in filings
-           if (getattr(f.entity, "identifier", None) if f.entity else None) == lei]
-    assert sap, f"no SAP FY2023 filing discovered for LEI {lei}"
+    asml = [f for f in filings
+            if (getattr(f.entity, "identifier", None) if f.entity else None) == lei]
+    assert asml, f"no ASML FY2023 filing discovered for LEI {lei}"
     ad = EUAdapter()
-    ad._names = {lei: "SAP SE"}
-    oim, meta = ad.fetch(sap[0])
+    ad._names = {lei: "ASML Holding N.V."}
+    oim, meta = ad.fetch(asml[0])
     facts = ad.extract_facts((oim, meta))
     row = mapping.map_facts_to_canonical(facts).iloc[0]
-    assert row["Revenue"] == pytest.approx(31_207e6, rel=1e-2)
+    assert row["Revenue"] == pytest.approx(27_558.5e6, rel=1e-3)
     assert row["AssetsEqLiabEquity_cat"] <= 1

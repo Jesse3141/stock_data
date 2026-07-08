@@ -14,11 +14,14 @@ esef,ifrs-full:Inventories,Inventories,1,1
 esef,ifrs-full:Liabilities,TotalLiabilities,1,1
 esef,ifrs-full:CurrentLiabilities,CurrentLiabilities,1,1
 esef,ifrs-full:NoncurrentPortionOfNoncurrentBorrowings,LongTermDebt,1,1
+esef,ifrs-full:LongtermBorrowings,LongTermDebt,2,1
 esef,ifrs-full:CurrentBorrowings,ShortTermDebt,1,1
+esef,ifrs-full:CurrentPortionOfLongtermBorrowings,ShortTermDebt,2,1
 esef,ifrs-full:Equity,Equity,1,1
 esef,ifrs-full:NumberOfSharesOutstanding,SharesOutstanding,1,1
 esef,ifrs-full:CashFlowsFromUsedInOperatingActivities,OCF,1,1
 esef,ifrs-full:CashFlowsFromUsedInInvestingActivities,ICF,1,1
 esef,ifrs-full:CashFlowsFromUsedInFinancingActivities,FinancingCF,1,1
 esef,ifrs-full:PurchaseOfPropertyPlantAndEquipment,CapEx,1,-1
+esef,ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities,CapEx,2,-1
 esef,ifrs-full:DividendsPaid,DividendsPaid,1,-1
