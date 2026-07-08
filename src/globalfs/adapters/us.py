@@ -45,17 +45,53 @@ def _fy_period_start(ddate_iso: str | None) -> str | None:
     return f"{y:04d}-{m:02d}-{d:02d}"
 
 
+def _drop_segment_and_partial_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop the two duplicate-tag sources that leak past default_postloadfilter.
+
+    default_postloadfilter applies ReportPeriodRawFilter, MainCoregRawFilter,
+    OfficialTagsOnlyRawFilter and USDOnlyRawFilter but OMITS
+    NoSegmentInfoRawFilter, and it never separates durations. So the joined
+    frame still carries, under the SAME native `tag` as the consolidated total:
+
+      1. Dimensional (segment) rows — a non-empty `segments` value (equity
+         components broken out by the equity-components axis; product/geography
+         revenue segments). secfsdstools' own standardizer drops these via
+         NoSegmentInfoRawFilter (keep `segments == ''`); we mirror that here.
+      2. Duration partials — a Q4 flow fact (`qtrs == 1`) shares the annual
+         fact's `ddate`, so ReportPeriodRawFilter keeps both. Instant/BS facts
+         are `qtrs == 0`; annual duration (IS/CF) facts are `qtrs == 4`. Keep
+         only the full-year span for flows.
+
+    Both filters are DEFENSIVE: a frame missing the column (the synthetic test
+    fixtures pre-date these columns) is treated as all-consolidated / not
+    partial, so nothing is dropped and the fixture contract is preserved.
+    `consolidated` (from `coreg`) is a DIFFERENT axis and is left untouched.
+    """
+    if "segments" in df.columns:
+        df = df[df["segments"].fillna("") == ""]
+    if "qtrs" in df.columns:
+        is_bs = df["report"] == "BS"
+        # BS/instant -> qtrs 0; IS/CF/duration -> qtrs 4 (full fiscal year).
+        keep = (is_bs & (df["qtrs"] == 0)) | (~is_bs & (df["qtrs"] == 4))
+        df = df[keep]
+    return df
+
+
 def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
     """Reshape a secfsdstools joined DataFrame into a FactFrame.
 
     Expected input columns (secfsdstools num+pre joined): cik, adsh, tag, value,
-    coreg, report, qtrs, ddate, form, fy, fp, filed, name, uom.
+    coreg, report, qtrs, ddate, form, fy, fp, filed, name, uom, segments.
     Only FY rows (fp == 'FY') are emitted — US canonical is annual-only.
     Only own-period rows are kept (secfsdstools ReportPeriodRawFilter upstream).
+    Dimensional (segment) rows and duration partials are dropped so the mapping
+    layer never has to pick between a consolidated total and a same-tag decoy
+    (see _drop_segment_and_partial_rows).
     """
     df = joined.copy()
     df = df[df["fp"] == "FY"]
     df = df[df["report"].isin(_REPORT_TO_STMT)]
+    df = _drop_segment_and_partial_rows(df)
 
     # CRITICAL: build `out` on df's index. `pd.DataFrame()` followed by scalar
     # assignment creates a ZERO-ROW column, and every later Series assignment
