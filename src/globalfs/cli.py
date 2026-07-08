@@ -1,9 +1,9 @@
 """globalfs command-line interface.
 
-    python -m globalfs ingest <market> --years 2021-2025 [--universe NAME]
-    python -m globalfs map
-    python -m globalfs coverage
-    python -m globalfs retry <market>
+    python -m src.globalfs ingest <market> --years 2021-2025 [--universe NAME]
+    python -m src.globalfs map
+    python -m src.globalfs coverage
+    python -m src.globalfs retry <market>
 
 The CLI stays thin: ingest orchestrates one market's fetch/extract loop honoring
 the ingest state (resume/skip/quarantine) and daily budget; map/coverage delegate
@@ -44,7 +44,10 @@ def _ingest(market: str, years: tuple[int, int], universe: str | None) -> None:
     # expands the (entity x year x period x basis) request grid. Task 12c
     # provides each market's implementation.
     for filing_ref in adapter.list_filings(years, universe):
-        key = ":".join(str(x) for x in filing_ref)
+        # Key via the adapter, NOT by unpacking filing_ref: KR/JP yield scalar
+        # tuples (handled by the base default) but EU yields Filing OBJECTS and
+        # overrides filing_key with a stable filing_index. See Adapter.filing_key.
+        key = adapter.filing_key(filing_ref)
         if state.should_skip(key):
             continue
         try:
@@ -70,17 +73,33 @@ def _ingest(market: str, years: tuple[int, int], universe: str | None) -> None:
 
 
 def _ingest_us(years: tuple[int, int]) -> None:
-    """US bridge: no network. Read the local secfsdstools cache per registry CIK."""
+    """US bridge: no network. Read the local secfsdstools cache per registry CIK.
+
+    Parity with the KR/JP/EU loop (per-CIK isolation + IngestState resume): one
+    CIK raising in extract_facts_for_cik must NOT abort the whole run, and an
+    already-succeeded CIK must be skipped on re-run. There is no daily budget or
+    'empty' concept here (the data is local), so no BudgetExhausted handling."""
     from src.globalfs.adapters.us import USAdapter
+    from src.globalfs.state import IngestState
     from src.globalfs import registry
 
     reg = registry.load_registry()
     us = reg[reg["market"] == "us"]
     ad = USAdapter()
+    state = IngestState("us")
     for local_id in us["local_id"]:
-        facts = ad.extract_facts_for_cik(int(local_id))
-        facts = facts[facts["fiscal_year"].between(years[0], years[1])]
-        _append_facts("us", facts)
+        key = str(local_id)          # the CIK, stringified
+        if state.should_skip(key):
+            continue
+        try:
+            facts = ad.extract_facts_for_cik(int(local_id))
+            facts = facts[facts["fiscal_year"].between(years[0], years[1])]
+            _append_facts("us", facts)
+            state.record(key, "ok")
+        except Exception as exc:     # per-CIK isolation: one break never kills the run
+            state.record(key, "failed", reason=_classify_error(exc))
+        finally:
+            state.save()
 
 
 def _append_facts(market: str, facts) -> None:

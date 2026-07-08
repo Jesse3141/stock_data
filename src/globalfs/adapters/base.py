@@ -28,3 +28,14 @@ class Adapter(ABC):
     @abstractmethod
     def extract_facts(self, payload) -> pd.DataFrame:
         """Turn one raw payload into a FactFrame (own-period contexts only)."""
+
+    def filing_key(self, filing_ref) -> str:
+        """Stable, deterministic resume/skip/quarantine key for one filing ref.
+
+        The CLI ingest loop keys every attempt through this method, so it MUST
+        be a pure function of the ref that is identical across runs. The default
+        colon-joins the ref's scalars — correct for KR/JP, whose list_filings
+        yields (entity, year, period, basis) tuples. EU overrides this because
+        its list_filings yields Filing OBJECTS, not tuples (iterating one would
+        raise or produce a non-deterministic key, breaking resume)."""
+        return ":".join(str(x) for x in filing_ref)

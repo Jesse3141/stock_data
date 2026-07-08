@@ -134,6 +134,104 @@ def test_build_adapter_missing_key_raises_friendly_systemexit(monkeypatch):
         cli._build_adapter("jp", state=None)
 
 
+def test_eu_filing_key_uses_stable_filing_index():
+    # FINDING 1(a): EU list_filings yields Filing OBJECTS, not tuples. Its key
+    # must be derived from the stable, unique filing_index (also the raw cache
+    # name / source_filing_id), never from iterating the object.
+    from src.globalfs.adapters.eu import EUAdapter
+
+    class _StubFiling:
+        filing_index = "5493001KJTIIGC8Y1R12-2023-12-31-ESEF-CH-0"
+
+    assert EUAdapter().filing_key(_StubFiling()) == \
+        "5493001KJTIIGC8Y1R12-2023-12-31-ESEF-CH-0"
+
+
+def test_default_filing_key_colon_joins_tuple_refs():
+    # KR/JP yield scalar tuples; the base default must reproduce the historical
+    # colon-joined key so existing state files keep resolving.
+    from src.globalfs.adapters.kr import KRAdapter
+    ad = KRAdapter.__new__(KRAdapter)          # no API key needed for this call
+    assert ad.filing_key(("00126380", 2023, "FY", True)) == "00126380:2023:FY:True"
+
+
+def test_ingest_loop_keys_via_adapter_not_tuple_unpacking(tmp_path, monkeypatch):
+    # FINDING 1(b): CLI-loop seam. A fake adapter yielding a NON-iterable filing
+    # ref (like EU's Filing object) must ingest cleanly because the loop keys via
+    # adapter.filing_key, not by unpacking the ref. Under the old
+    # ":".join(str(x) for x in filing_ref) this raises TypeError before the try
+    # block and aborts the whole run.
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs import cli
+    from src.globalfs.state import IngestState
+
+    class _Ref:                                # not iterable, mimics Filing
+        def __init__(self, idx):
+            self.filing_index = idx
+
+    class _FakeAdapter:
+        def list_filings(self, years, universe):
+            yield _Ref("fidx-1")
+
+        def filing_key(self, ref):
+            return str(ref.filing_index)
+
+        def fetch(self, ref):
+            return pd.DataFrame([dict(
+                entity_id="e1", fiscal_year=2023, period_type="FY",
+                consolidated=True, stmt="IS", concept="Revenue", value=1.0,
+                source_filing_id="eu:fidx-1")])
+
+        def extract_facts(self, payload):
+            return payload
+
+    monkeypatch.setattr(cli, "_build_adapter", lambda market, state: _FakeAdapter())
+    cli._ingest("eu", (2023, 2023), None)
+    st = IngestState("eu")
+    assert st.should_skip("fidx-1")            # recorded ok under the stable key
+    assert st.outcome_counts().get("ok") == 1
+
+
+def test_ingest_us_isolates_per_cik_and_resumes(tmp_path, monkeypatch):
+    # FINDING 2: US ingest parity. One CIK raising must not abort the run; the
+    # failure is recorded in IngestState, siblings still ingest, and a re-run
+    # skips the already-succeeded CIKs (only the failed one is retried).
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs import cli, registry
+    from src.globalfs.adapters import us as us_mod
+    from src.globalfs.state import IngestState
+
+    reg = pd.DataFrame({"market": ["us", "us", "us"],
+                        "local_id": [1, 2, 3],
+                        "name": ["A", "B", "C"]})
+    monkeypatch.setattr(registry, "load_registry", lambda: reg)
+
+    calls = []
+
+    def fake_extract(self, cik):
+        calls.append(cik)
+        if cik == 2:
+            raise RuntimeError("boom")
+        return pd.DataFrame([dict(
+            entity_id=str(cik), fiscal_year=2023, period_type="FY",
+            consolidated=True, stmt="IS", concept="Revenue", value=1.0,
+            source_filing_id=f"us:{cik}")])
+
+    monkeypatch.setattr(us_mod.USAdapter, "extract_facts_for_cik", fake_extract)
+
+    cli._ingest_us((2023, 2023))
+    assert calls == [1, 2, 3]                  # CIK 2 raising did not abort
+    st = IngestState("us")
+    assert st.outcome_counts().get("ok") == 2
+    assert st.outcome_counts().get("failed") == 1
+    assert st.should_skip("1") and st.should_skip("3")
+    assert not st.should_skip("2")
+
+    calls.clear()
+    cli._ingest_us((2023, 2023))               # resume
+    assert calls == [2]                        # only the failed CIK retried
+
+
 def test_ingest_budget_exhausted_never_recorded_as_failed(tmp_path, monkeypatch):
     # DISCRIMINATING TEST (Task 7 BudgetExhausted contract): BudgetExhausted
     # subclasses RuntimeError, so the ingest loop's `except BudgetExhausted`
@@ -151,6 +249,9 @@ def test_ingest_budget_exhausted_never_recorded_as_failed(tmp_path, monkeypatch)
 
         def list_filings(self, years, universe):
             yield ("e1", 2023, "FY", True)
+
+        def filing_key(self, ref):           # base-default contract (tuple ref)
+            return ":".join(str(x) for x in ref)
 
         def fetch(self, ref):
             raise self._exc

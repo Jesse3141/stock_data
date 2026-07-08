@@ -292,6 +292,14 @@ class EUAdapter(Adapter):
                     best[key] = f
         yield from best.values()
 
+    def filing_key(self, filing_ref) -> str:
+        """EU yields xbrl-filings-api Filing OBJECTS, so the tuple-joining
+        default is wrong (a Filing is not a stable iterable of scalars). Key on
+        filing_index — the globally-unique id (LEI-period-ESEF-country-seq) that
+        also names the raw cache file and the source_filing_id, so it is stable
+        and unique per filing across runs."""
+        return str(filing_ref.filing_index)
+
     @staticmethod
     def _newer(a, b) -> bool:
         """True if filing `a` should replace `b` in the (LEI, period) dedup.
