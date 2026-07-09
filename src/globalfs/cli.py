@@ -171,6 +171,23 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("map")
     sub.add_parser("coverage")
+
+    psc = sub.add_parser("screen")
+    psc.add_argument("filters", help='JSON filter DSL, e.g. \'{"TotalAssets__gte": 1e11}\'')
+    psc.add_argument("--currency", default="USD",
+                     help="report currency for numeric comparisons (default USD)")
+    psc.add_argument("--period-type", default="FY",
+                     help="period filter (default FY; 'all'/'none' includes interim)")
+    psc.add_argument("--max-cat", type=float, default=None,
+                     help="optional balance-identity quality gate (drops cat > N)")
+
+    pfin = sub.add_parser("financials")
+    pfin.add_argument("company")
+    pfin.add_argument("market")
+    pfin.add_argument("--years", default=None)
+    pfin.add_argument("--currency", default=None,
+                      help="convert native monetary fields to this currency")
+
     pr = sub.add_parser("retry")
     pr.add_argument("market")
     pr.add_argument("--reset-empty", action="store_true",
@@ -188,6 +205,23 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "coverage":
         rep = pipeline.coverage_report()
         print(rep.to_string(index=False))
+    elif args.cmd == "screen":
+        import json
+        from src.globalfs import query
+        pt = None if str(args.period_type).lower() in ("all", "none", "") \
+            else args.period_type
+        out = query.screen(json.loads(args.filters), currency=args.currency,
+                           period_type=pt, max_cat=args.max_cat)
+        print(out.to_string(index=False))
+    elif args.cmd == "financials":
+        from src.globalfs import query
+        years = None
+        if args.years:
+            lo, hi = _parse_years(args.years)
+            years = range(lo, hi + 1)
+        out = query.get_financials(args.company, args.market, years,
+                                   currency=args.currency)
+        print(out.to_string(index=False))
     elif args.cmd == "retry":
         # Requeue only non-quarantined failures; quarantined keys stay skipped.
         # --reset-empty additionally reopens terminal 'empty' records (operator

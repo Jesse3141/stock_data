@@ -33,14 +33,28 @@ def _records(df: pd.DataFrame) -> list[dict]:
     ]
 
 
-def get_financials(company: str, market: str, years=None) -> list[dict]:
-    """Return one entity's canonical rows (match entity_id or name substring)."""
-    return _records(query.get_financials(company, market, years))
+def get_financials(company: str, market: str, years=None,
+                   currency: str | None = None) -> list[dict]:
+    """Return one entity's canonical rows (match entity_id or name substring).
+
+    `currency` (e.g. "USD") converts native monetary fields to a common report
+    currency before returning; omit for as-reported native values.
+    """
+    return _records(query.get_financials(company, market, years, currency=currency))
 
 
-def screen(filters: dict) -> list[dict]:
-    """Filter the canonical table with the DSL {col__gte/lte/gt/lt: value}."""
-    return _records(query.screen(filters))
+def screen(filters: dict, currency: str | None = "USD",
+           period_type: str | None = "FY", max_cat: float | None = None) -> list[dict]:
+    """Filter the canonical table with the DSL {col__gte/lte/gt/lt: value}.
+
+    Monetary fields are converted to `currency` (default USD) BEFORE thresholds
+    so native KRW/JPY/EUR values never rank against USD. `period_type` defaults
+    to 'FY' (interim rows are cumulative year-to-date; pass null to include).
+    Low-quality rows are kept and tagged in a `quality_flag` column; `max_cat`
+    optionally gates by balance-identity bucket.
+    """
+    return _records(query.screen(filters, currency=currency,
+                                 period_type=period_type, max_cat=max_cat))
 
 
 _TOOLS = [get_financials, screen]

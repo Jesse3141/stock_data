@@ -4,9 +4,11 @@ Pipeline per (entity, fiscal_year, period_type, consolidated) group:
   1. priority resolve: for each canonical_field, first-present native concept wins
   2. weight: multiply the winning value by +1/-1 to normalise sign
   3. derive: ordered derivation rules fill fields not reported directly
-  4. dedup: latest filing_date wins for the WHOLE row (never mix filings)
-  5. validate: expected-sign check + AssetsEqLiabEquity_cat bucket
-  6. score: coverage_score = fraction of the 22 fields non-null
+  4. dedup: FIELD-LEVEL — each canonical field takes its latest non-null value
+     across the key's filings (a narrow amendment cannot wipe unrelated fields)
+  5. validate: expected-sign check (sign_violations, surfaced as a warning) +
+     AssetsEqLiabEquity_cat bucket
+  6. score: coverage_score = fraction of the canonical fields non-null
 
 Mapping tables are CSV (mapping/<taxonomy>.csv). Sums-of-siblings and any
 arithmetic live ONLY in DERIVATIONS below, never in the CSV.
@@ -25,11 +27,22 @@ _MAPPING_DIR = Path(__file__).resolve().parent.parent.parent / "mapping"
 CANONICAL_FIELDS = [
     # Income
     "Revenue", "CostOfRevenue", "GrossProfit", "OperatingExpenses",
-    "OperatingIncome", "NetIncome", "EPS_basic",
+    "OperatingIncome", "InterestExpense", "PretaxIncome", "IncomeTaxExpense",
+    # NetIncome is on an INCLUDING-NCI basis on EVERY market (see the NetIncome
+    # comment in resolve_fields / the CSVs); NetIncomeAttributableToParent holds
+    # the parent-only figure where the filer reports it.
+    "NetIncome", "NetIncomeAttributableToParent",
+    "EPS_basic",
     # Balance
     "TotalAssets", "CurrentAssets", "Cash", "Inventories",
+    "AccountsReceivable", "Goodwill", "Intangibles",
     "TotalLiabilities", "CurrentLiabilities", "LongTermDebt",
-    "ShortTermDebt", "Equity", "SharesOutstanding",
+    "ShortTermDebt",
+    # Equity is TOTAL equity (INCLUDING NCI) on every market so that
+    # Assets == Liabilities + Equity holds for filers with a minority interest;
+    # EquityAttributableToParent / NonControllingInterest split it where reported.
+    "Equity", "EquityAttributableToParent", "NonControllingInterest",
+    "SharesOutstanding",
     # Cash flow
     "OCF", "ICF", "FinancingCF", "CapEx", "DividendsPaid",
 ]
@@ -42,11 +55,16 @@ CANONICAL_FIELDS = [
 # (a POSITIVE canonical CapEx would mean a mis-signed source tag or mapping).
 EXPECTED_SIGN = {
     "Revenue": "+", "CostOfRevenue": "+", "GrossProfit": "any",
-    "OperatingExpenses": "+", "OperatingIncome": "any", "NetIncome": "any",
+    "OperatingExpenses": "+", "OperatingIncome": "any",
+    "InterestExpense": "+",
+    "PretaxIncome": "any", "IncomeTaxExpense": "any", "NetIncome": "any",
+    "NetIncomeAttributableToParent": "any",
     "EPS_basic": "any",
     "TotalAssets": "+", "CurrentAssets": "+", "Cash": "+", "Inventories": "+",
+    "AccountsReceivable": "+", "Goodwill": "+", "Intangibles": "+",
     "TotalLiabilities": "+", "CurrentLiabilities": "+", "LongTermDebt": "+",
-    "ShortTermDebt": "+", "Equity": "any", "SharesOutstanding": "+",
+    "ShortTermDebt": "+", "Equity": "any", "EquityAttributableToParent": "any",
+    "NonControllingInterest": "any", "SharesOutstanding": "+",
     "OCF": "any", "ICF": "any", "FinancingCF": "any",
     "CapEx": "-", "DividendsPaid": "-",
 }
@@ -158,10 +176,39 @@ def _derive_gross_profit(r: dict, ctx: DerivationContext) -> None:
         r["GrossProfit"] = r["Revenue"] - r["CostOfRevenue"]
 
 
+# A "total costs and expenses" native concept bundles COGS together with
+# operating expenses. Mapping it straight to OperatingExpenses double-counts
+# COGS (it inflates OperatingExpenses AND makes _derive_operating_income
+# subtract COGS twice). Instead derive OperatingExpenses = total - COGS so the
+# GrossProfit - OperatingExpenses identity stays COGS-consistent.
+_TOTAL_COSTS_CONCEPT: dict[str, str] = {"us_gaap": "CostsAndExpenses"}
+
+
+def _derive_operating_expenses(r: dict, ctx: DerivationContext) -> None:
+    if pd.notna(r["OperatingExpenses"]):
+        return
+    concept = _TOTAL_COSTS_CONCEPT.get(ctx.taxonomy or "")
+    if not concept:
+        return
+    total = ctx.native(concept)
+    if pd.notna(total) and pd.notna(r["CostOfRevenue"]):
+        r["OperatingExpenses"] = float(total) - r["CostOfRevenue"]
+
+
 def _derive_operating_income(r: dict, ctx: DerivationContext) -> None:
     if (pd.isna(r["OperatingIncome"]) and pd.notna(r["GrossProfit"])
             and pd.notna(r["OperatingExpenses"])):
         r["OperatingIncome"] = r["GrossProfit"] - r["OperatingExpenses"]
+
+
+def _derive_pretax_income(r: dict, ctx: DerivationContext) -> None:
+    # PretaxIncome = NetIncome + IncomeTaxExpense when not reported directly.
+    # IncomeTaxExpense carries weight +1 (positive = expense), so adding it
+    # back to NetIncome reconstructs income-before-tax. A tax BENEFIT is a
+    # negative IncomeTaxExpense and this identity still holds.
+    if (pd.isna(r["PretaxIncome"]) and pd.notna(r["NetIncome"])
+            and pd.notna(r["IncomeTaxExpense"])):
+        r["PretaxIncome"] = r["NetIncome"] + r["IncomeTaxExpense"]
 
 
 # Per-taxonomy component lists for summed fields. Task 11 extends these when it
@@ -175,6 +222,13 @@ _SHORT_TERM_DEBT_COMPONENTS = {
               "ifrs-full_CurrentPortionOfLongtermBorrowings"],
     "jppfs": ["jppfs_cor:ShortTermLoansPayable",
               "jppfs_cor:CurrentPortionOfLongTermLoansPayable"],
+    # ESEF filers routinely tag BOTH current borrowings AND the current portion
+    # of long-term borrowings; without the sum only the CSV prio-1 pick
+    # (CurrentBorrowings) is kept and the current portion is dropped.
+    "esef": ["ifrs-full:CurrentBorrowings",
+             "ifrs-full:CurrentPortionOfLongtermBorrowings"],
+    "jpigp": ["jpigp_cor:ShortTermBorrowingsIFRS",
+              "jpigp_cor:CurrentPortionOfLongTermBorrowingsIFRS"],
 }
 
 _CAPEX_COMPONENTS: dict[str, list[str]] = {
@@ -230,7 +284,9 @@ DERIVATIONS = [
     _derive_capex,
     _derive_total_liabilities,
     _derive_gross_profit,
+    _derive_operating_expenses,   # strip COGS from a total-costs concept first
     _derive_operating_income,
+    _derive_pretax_income,
 ]
 
 
@@ -300,8 +356,16 @@ def _taxonomy_for_group(g: pd.DataFrame) -> str:
 def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
     """Map an arbitrary FactFrame into the canonical table (one row per key).
 
-    Dedup: within each key, keep only the rows of the single latest filing_date
-    (the WHOLE latest filing wins, never mixing amended + original figures).
+    Dedup is FIELD-LEVEL, not whole-filing: within each canonical key, filings
+    are resolved independently and merged so that each canonical field takes its
+    latest non-null value. A later filing overrides a field it re-reports (the
+    old whole-filing-latest-wins behaviour for that field), but a narrow
+    amendment that restates only, say, the income statement no longer wipes the
+    balance-sheet fields carried by the original filing.
+
+    Row-level metadata (source_filing_id, filing_date, currency, entity_name…)
+    is taken from the LATEST filing in the key. sign_violations() is run on the
+    merged row and surfaced as a UserWarning (advertised validation step 5).
     """
     from src.globalfs.schema import validate_fact_frame
     validate_fact_frame(facts)
@@ -310,29 +374,47 @@ def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
 
     rows = []
     for key, g in facts.groupby(_KEY, dropna=False):
-        # whole-FILING dedup: keep only the single latest filing for this
-        # canonical key. Tie-break when two filings share a filing_date:
-        # highest source_filing_id wins — deterministic, never mixes filings.
-        # Null filing_dates sort lowest (fillna("")); an all-null group keeps
-        # all its rows instead of crashing on an empty equality filter.
-        fd = g["filing_date"].fillna("")
-        latest = fd.max()
-        g = g[fd == latest]
-        winner = g["source_filing_id"].max()
-        g = g[g["source_filing_id"] == winner]
-        taxonomy = _taxonomy_for_group(g)
-        resolved = apply_derivations(resolve_fields(g, taxonomy), g, taxonomy)
+        # Order this key's filings oldest -> newest. A filing is one
+        # source_filing_id; ties on filing_date break by source_filing_id.
+        # Null filing_dates sort lowest via fillna(""). All-null dates keep a
+        # stable, deterministic order.
+        filings = []
+        for fid, fg in g.groupby("source_filing_id", dropna=False):
+            fdate = fg["filing_date"].fillna("").max()
+            filings.append((fdate, "" if pd.isna(fid) else str(fid), fg))
+        filings.sort(key=lambda t: (t[0], t[1]))
+
+        # FIELD-LEVEL merge: later filings overwrite only the fields they
+        # actually supply (non-null), so unrelated fields survive an amendment.
+        merged = {f: np.nan for f in CANONICAL_FIELDS}
+        for _fdate, _fid, fg in filings:
+            taxonomy = _taxonomy_for_group(fg)
+            resolved = apply_derivations(resolve_fields(fg, taxonomy), fg, taxonomy)
+            for f in CANONICAL_FIELDS:
+                if pd.notna(resolved[f]):
+                    merged[f] = resolved[f]
+
+        latest_fg = filings[-1][2]
+        latest_date = filings[-1][0]
         row = dict(zip(_KEY, key))
-        row.update(resolved)
+        row.update(merged)
         for c in _META_CARRY:
-            row[c] = g[c].iloc[0]
-        row["currency"] = _pick_currency(g)  # never a non-currency uom
-        row["source_filing_id"] = winner
-        row["filing_date"] = latest if latest else None  # "" sentinel -> null
+            row[c] = latest_fg[c].iloc[0]
+        # currency from the latest filing; fall back to the whole key group if
+        # the latest filing carries no monetary fact (e.g. an EPS-only refiling).
+        row["currency"] = _pick_currency(latest_fg) or _pick_currency(g)
+        row["source_filing_id"] = latest_fg["source_filing_id"].iloc[0]
+        row["filing_date"] = latest_date if latest_date else None
         row["period_start"] = g["period_start"].dropna().min()
         row["period_end"] = g["period_end"].max()
-        row["coverage_score"] = coverage_score(resolved)
-        row["AssetsEqLiabEquity_cat"] = assets_eq_liab_equity_cat(resolved)
+        row["coverage_score"] = coverage_score(merged)
+        row["AssetsEqLiabEquity_cat"] = assets_eq_liab_equity_cat(merged)
+        viol = sign_violations(merged)
+        if viol:
+            warnings.warn(
+                f"sign violation(s) in canonical row {key}: {viol}",
+                UserWarning,
+            )
         rows.append(row)
     return pd.DataFrame(rows)[_canonical_columns()]
 
@@ -349,7 +431,7 @@ def _canonical_columns() -> list[str]:
 
 
 def coverage_score(resolved: dict[str, float]) -> float:
-    """Fraction of the 22 canonical statement fields that are non-null.
+    """Fraction of the canonical statement fields that are non-null.
 
     NOTE (spec limitation): conflates not-applicable (a bank with no Inventories)
     with genuinely-missing. No per-sector weighting in v1.

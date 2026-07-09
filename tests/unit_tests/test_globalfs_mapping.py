@@ -9,10 +9,14 @@ from src.globalfs import mapping
 def test_canonical_fields_list_matches_spec():
     assert mapping.CANONICAL_FIELDS == [
         "Revenue", "CostOfRevenue", "GrossProfit", "OperatingExpenses",
-        "OperatingIncome", "NetIncome", "EPS_basic",
+        "OperatingIncome", "InterestExpense", "PretaxIncome",
+        "IncomeTaxExpense", "NetIncome", "NetIncomeAttributableToParent",
+        "EPS_basic",
         "TotalAssets", "CurrentAssets", "Cash", "Inventories",
+        "AccountsReceivable", "Goodwill", "Intangibles",
         "TotalLiabilities", "CurrentLiabilities", "LongTermDebt",
-        "ShortTermDebt", "Equity", "SharesOutstanding",
+        "ShortTermDebt", "Equity", "EquityAttributableToParent",
+        "NonControllingInterest", "SharesOutstanding",
         "OCF", "ICF", "FinancingCF", "CapEx", "DividendsPaid",
     ]
 
@@ -252,8 +256,9 @@ def test_coverage_score_is_fraction_non_null():
     resolved = {f: np.nan for f in mapping.CANONICAL_FIELDS}
     resolved["Revenue"] = 1.0
     resolved["TotalAssets"] = 1.0
-    # 2 of 22 fields present
-    assert mapping.coverage_score(resolved) == pytest.approx(2 / 22)
+    # 2 of len(CANONICAL_FIELDS) fields present
+    assert mapping.coverage_score(resolved) == pytest.approx(
+        2 / len(mapping.CANONICAL_FIELDS))
 
 
 def test_assets_eq_liab_equity_cat_buckets():
@@ -337,3 +342,162 @@ def test_mapping_tables_cover_most_canonical_fields(taxonomy, min_fields):
     assert len(covered) >= min_fields, (
         f"{taxonomy} covers only {sorted(covered)}"
     )
+
+
+# --------------------------------------------------------------------------- #
+# Schema-gap fields (interest coverage, tangible book value, receivables)
+# --------------------------------------------------------------------------- #
+_NEW_SCHEMA_FIELDS = [
+    "InterestExpense", "Goodwill", "Intangibles", "AccountsReceivable",
+    "NetIncomeAttributableToParent", "EquityAttributableToParent",
+    "NonControllingInterest",
+]
+
+
+def test_new_canonical_fields_present_in_schema_and_sign_registry():
+    for f in _NEW_SCHEMA_FIELDS:
+        assert f in mapping.CANONICAL_FIELDS
+        assert f in mapping.EXPECTED_SIGN
+
+
+@_pytest.mark.parametrize("taxonomy", ["us_gaap", "esef", "kifrs", "jppfs", "jpigp"])
+def test_schema_gap_fields_mapped_every_market(taxonomy):
+    covered = set(mapping.load_mapping_table(taxonomy)["canonical_field"])
+    for f in ["InterestExpense", "Goodwill", "Intangibles", "AccountsReceivable"]:
+        assert f in covered, f"{taxonomy} missing {f}"
+
+
+def test_us_interest_expense_and_tangible_fields_resolve():
+    facts = _facts([
+        _base("InterestExpense", 42.0),
+        _base("Goodwill", 300.0, stmt="BS"),
+        _base("IntangibleAssetsNetExcludingGoodwill", 120.0, stmt="BS"),
+        _base("AccountsReceivableNetCurrent", 75.0, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["InterestExpense"] == 42.0
+    assert resolved["Goodwill"] == 300.0
+    assert resolved["Intangibles"] == 120.0
+    assert resolved["AccountsReceivable"] == 75.0
+
+
+# --------------------------------------------------------------------------- #
+# Cross-market semantic consistency: NetIncome / Equity on an incl-NCI basis
+# --------------------------------------------------------------------------- #
+def test_us_net_income_prefers_incl_nci_total_and_records_parent():
+    # ProfitLoss (incl-NCI total) must win over NetIncomeLoss (parent-only) so
+    # canonical NetIncome is on the SAME basis as ESEF/K-IFRS/JP (ProfitLoss).
+    facts = _facts([
+        _base("ProfitLoss", 100.0),       # incl NCI
+        _base("NetIncomeLoss", 90.0),     # parent-only
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["NetIncome"] == 100.0
+    assert resolved["NetIncomeAttributableToParent"] == 90.0
+
+
+def test_us_net_income_falls_back_to_net_income_loss():
+    # A filer with NO minority interest reports only NetIncomeLoss; it must
+    # still populate NetIncome (fallback), not go NaN.
+    facts = _facts([_base("NetIncomeLoss", 90.0)])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["NetIncome"] == 90.0
+
+
+def test_us_nci_filer_balance_check_passes_with_total_equity():
+    # A US filer WITH non-controlling interest: total equity (incl NCI) must be
+    # canonical Equity so Assets == Liabilities + Equity holds and the row is
+    # bucketed 0 (exact) rather than wrongly failing by ~NCI/Assets.
+    facts = _facts([
+        _base("Assets", 1000.0, stmt="BS"),
+        _base("Liabilities", 600.0, stmt="BS"),
+        _base("StockholdersEquity", 350.0, stmt="BS"),  # parent-only
+        _base("StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+              400.0, stmt="BS"),                          # total incl NCI
+        _base("MinorityInterest", 50.0, stmt="BS"),
+    ])
+    row = mapping.map_facts_to_canonical(facts).iloc[0]
+    assert row["Equity"] == 400.0
+    assert row["EquityAttributableToParent"] == 350.0
+    assert row["NonControllingInterest"] == 50.0
+    assert row["AssetsEqLiabEquity_cat"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# Field-level dedup: a narrow amendment must not wipe unrelated fields
+# --------------------------------------------------------------------------- #
+def test_field_level_dedup_is_only_amendment_keeps_original_bs():
+    original = [_base("Revenues", 100.0), _base("Assets", 500.0, stmt="BS")]
+    amend = _base("Revenues", 111.0)          # 10-K/A restating ONLY the IS
+    amend["filing_date"] = "2023-06-01"
+    amend["is_amendment"] = True
+    amend["source_filing_id"] = "us:f2"
+    canon = mapping.map_facts_to_canonical(_facts(original + [amend]))
+    assert len(canon) == 1
+    row = canon.iloc[0]
+    assert row["Revenue"] == 111.0        # latest filing supplies Revenue
+    assert row["TotalAssets"] == 500.0    # original BS preserved, NOT wiped
+    assert row["source_filing_id"] == "us:f2"
+
+
+# --------------------------------------------------------------------------- #
+# ESEF short-term debt sibling sum (current borrowings + current portion)
+# --------------------------------------------------------------------------- #
+def test_esef_short_term_debt_sums_both_components():
+    facts = _facts([
+        _base("ifrs-full:CurrentBorrowings", 30.0, stmt="BS"),
+        _base("ifrs-full:CurrentPortionOfLongtermBorrowings", 20.0, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "esef")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="esef")
+    assert out["ShortTermDebt"] == 50.0
+
+
+# --------------------------------------------------------------------------- #
+# Japan mapping holes: shares/EPS (jppfs) and shares/debt (jpigp)
+# --------------------------------------------------------------------------- #
+def test_jppfs_maps_shares_and_eps():
+    facts = _facts([
+        _base("jppfs_cor:NumberOfIssuedShares", 1_000_000.0, stmt="BS"),
+        _base("jppfs_cor:BasicEarningsLossPerShare", 12.5),
+    ])
+    resolved = mapping.resolve_fields(facts, "jppfs")
+    assert resolved["SharesOutstanding"] == 1_000_000.0
+    assert resolved["EPS_basic"] == 12.5
+
+
+def test_jpigp_maps_shares_and_debt():
+    facts = _facts([
+        _base("jpigp_cor:NumberOfIssuedSharesIFRS", 2_000_000.0, stmt="BS"),
+        _base("jpigp_cor:LongTermBorrowingsIFRS", 500.0, stmt="BS"),
+        _base("jpigp_cor:ShortTermBorrowingsIFRS", 100.0, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "jpigp")
+    assert resolved["SharesOutstanding"] == 2_000_000.0
+    assert resolved["LongTermDebt"] == 500.0
+    assert resolved["ShortTermDebt"] == 100.0
+
+
+# --------------------------------------------------------------------------- #
+# CostsAndExpenses must not double-count COGS into OperatingExpenses
+# --------------------------------------------------------------------------- #
+def test_operating_expenses_from_costs_and_expenses_excludes_cogs():
+    facts = _facts([
+        _base("Revenues", 1000.0),
+        _base("CostOfRevenue", 600.0),
+        _base("CostsAndExpenses", 900.0),   # total = 600 COGS + 300 opex
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["OperatingExpenses"] == 300.0   # COGS stripped out
+    assert out["GrossProfit"] == 400.0
+    assert out["OperatingIncome"] == 100.0     # 1000 - 900, not 400 - 900
+
+
+# --------------------------------------------------------------------------- #
+# sign_violations() must actually run inside the pipeline (advertised step 5)
+# --------------------------------------------------------------------------- #
+def test_map_facts_to_canonical_flags_sign_violation():
+    facts = _facts([_base("Revenues", -5.0)])  # Revenue expected '+' -> violation
+    with pytest.warns(UserWarning, match="sign violation"):
+        mapping.map_facts_to_canonical(facts)

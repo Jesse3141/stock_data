@@ -206,6 +206,163 @@ def test_discrete_quarters_duplicates_without_filing_date_keep_last():
     assert out[out["period"] == "Q4d"].iloc[0]["Revenue"] == 75.0
 
 
+# --- screen(): currency normalization, period filter, quality flags ---------
+
+
+def _rates_krw_usd(tmp_path):
+    """ECB parquet with KRW+USD per EUR (12-31 holiday -> falls back to 12-29)."""
+    from src.globalfs import fx
+    rates = pd.DataFrame([
+        {"currency": "KRW", "date": "2023-12-29", "rate": 1400.0},
+        {"currency": "USD", "date": "2023-12-29", "rate": 1.08},
+    ])
+    return fx._write(rates, tmp_path / "r.parquet")
+
+
+def _canon_mixed(tmp_path, monkeypatch):
+    """One USD giant + one KRW small-cap whose NATIVE TotalAssets clears a
+    native threshold but whose USD-converted value does not."""
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.storage import canonical_path, write_parquet
+    df = pd.DataFrame([
+        {"market": "us", "entity_id": "apple", "entity_name": "APPLE INC",
+         "fiscal_year": 2023, "period_type": "FY", "consolidated": True,
+         "currency": "USD", "period_start": "2023-01-01",
+         "period_end": "2023-12-31", "TotalAssets": 3.5e11,
+         "AssetsEqLiabEquity_cat": 0},
+        {"market": "kr", "entity_id": "smallcap", "entity_name": "TINY KR CO",
+         "fiscal_year": 2023, "period_type": "FY", "consolidated": True,
+         "currency": "KRW", "period_start": "2023-01-01",
+         "period_end": "2023-12-31", "TotalAssets": 1e11,
+         "AssetsEqLiabEquity_cat": 0},
+    ])
+    write_parquet(df, canonical_path())
+
+
+def test_screen_converts_to_common_currency_before_threshold(tmp_path, monkeypatch):
+    # CRITICAL: native-currency mixing. 1e11 KRW (~7.7e7 USD) must NOT clear a
+    # 1e11 threshold just because the raw KRW number does; only the USD giant does.
+    _canon_mixed(tmp_path, monkeypatch)
+    rp = _rates_krw_usd(tmp_path)
+    out = query.screen({"TotalAssets__gte": 1e11}, currency="USD", rates_path=rp)
+    assert set(out["entity_id"]) == {"apple"}
+    assert (out["currency"] == "USD").all()
+    assert out.iloc[0]["native_currency"] == "USD"
+
+
+def test_screen_excludes_interim_rows_by_default(tmp_path, monkeypatch):
+    # HIGH: US emits FY only; KR/JP emit FY + interim (HY/Q1/Q3). Default
+    # period_type='FY' so a company's cumulative Q1 revenue never ranks beside FY.
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.storage import canonical_path, write_parquet
+    base = {"market": "kr", "entity_id": "1", "entity_name": "KR CO",
+            "consolidated": True, "currency": "USD", "fiscal_year": 2023,
+            "period_start": "2023-01-01", "period_end": "2023-12-31",
+            "AssetsEqLiabEquity_cat": 0}
+    df = pd.DataFrame([
+        {**base, "period_type": "FY", "Revenue": 100.0},
+        {**base, "period_type": "Q1", "Revenue": 25.0},
+        {**base, "period_type": "HY", "Revenue": 55.0},
+    ])
+    write_parquet(df, canonical_path())
+    out = query.screen({"market": "kr"})              # default period_type='FY'
+    assert set(out["period_type"]) == {"FY"}
+    assert len(out) == 1
+    # opt-in: include interim
+    out_all = query.screen({"market": "kr"}, period_type=None)
+    assert set(out_all["period_type"]) == {"FY", "Q1", "HY"}
+
+
+def _canon_quality(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.storage import canonical_path, write_parquet
+    base = {"market": "us", "fiscal_year": 2023, "period_type": "FY",
+            "consolidated": True, "currency": "USD",
+            "period_start": "2023-01-01", "period_end": "2023-12-31",
+            "TotalAssets": 1e9}
+    df = pd.DataFrame([
+        {**base, "entity_id": "clean", "entity_name": "CLEAN", "AssetsEqLiabEquity_cat": 0},
+        {**base, "entity_id": "badcat", "entity_name": "BADCAT", "AssetsEqLiabEquity_cat": 100},
+        {**base, "entity_id": "nanval", "entity_name": "NANVAL", "AssetsEqLiabEquity_cat": None},
+    ])
+    write_parquet(df, canonical_path())
+
+
+def test_screen_attaches_quality_flag_warn_not_drop(tmp_path, monkeypatch):
+    # HIGH (design: warn-not-drop): low-quality rows stay in output but carry a
+    # quality_flag; clean rows carry an empty flag.
+    _canon_quality(tmp_path, monkeypatch)
+    out = query.screen({"market": "us"})
+    flags = dict(zip(out["entity_id"], out["quality_flag"]))
+    assert flags["clean"] == ""
+    assert "balance_cat_high" in flags["badcat"]
+    assert "validation_missing" in flags["nanval"]
+    assert set(out["entity_id"]) == {"clean", "badcat", "nanval"}  # nothing dropped
+
+
+def test_screen_optional_max_cat_gate_drops_low_quality(tmp_path, monkeypatch):
+    _canon_quality(tmp_path, monkeypatch)
+    out = query.screen({"market": "us"}, max_cat=5)
+    assert set(out["entity_id"]) == {"clean"}  # badcat(100) + nanval(NaN) gated out
+
+
+def test_screen_missing_fx_row_does_not_crash_and_is_flagged(tmp_path, monkeypatch):
+    # CRITICAL resilience: a row whose currency has no ECB rate must not crash
+    # the batch; it is flagged fx_missing and its monetary value nulled so a
+    # native number can't spuriously satisfy a threshold.
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.storage import canonical_path, write_parquet
+    rp = _rates_krw_usd(tmp_path)                      # has KRW+USD, NOT JPY
+    df = pd.DataFrame([
+        {"market": "us", "entity_id": "usd", "entity_name": "USD CO",
+         "fiscal_year": 2023, "period_type": "FY", "consolidated": True,
+         "currency": "USD", "period_start": "2023-01-01",
+         "period_end": "2023-12-31", "TotalAssets": 5e9, "AssetsEqLiabEquity_cat": 0},
+        {"market": "jp", "entity_id": "jpy", "entity_name": "JPY CO",
+         "fiscal_year": 2023, "period_type": "FY", "consolidated": True,
+         "currency": "JPY", "period_start": "2023-01-01",
+         "period_end": "2023-12-31", "TotalAssets": 9e11, "AssetsEqLiabEquity_cat": 0},
+    ])
+    write_parquet(df, canonical_path())
+    out = query.screen({}, currency="USD", period_type=None, rates_path=rp)
+    flags = dict(zip(out["entity_id"], out["quality_flag"]))
+    assert "fx_missing" in flags["jpy"]
+    jpy = out[out["entity_id"] == "jpy"].iloc[0]
+    assert pd.isna(jpy["TotalAssets"])                 # nulled: can't compare natively
+    assert out[out["entity_id"] == "usd"].iloc[0]["TotalAssets"] == pytest.approx(5e9)
+
+
+def test_get_financials_converts_when_currency_given(tmp_path, monkeypatch):
+    # to_currency reachable through get_financials(currency=...).
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs.storage import canonical_path, write_parquet
+    rp = _rates_krw_usd(tmp_path)
+    df = pd.DataFrame([{"market": "kr", "entity_id": "1", "entity_name": "KR CO",
+                        "fiscal_year": 2023, "period_type": "FY",
+                        "consolidated": True, "currency": "KRW",
+                        "period_start": "2023-01-01", "period_end": "2023-12-31",
+                        "TotalAssets": 1400.0}])
+    write_parquet(df, canonical_path())
+    out = query.get_financials("1", "kr", currency="USD", rates_path=rp)
+    assert out.iloc[0]["TotalAssets"] == pytest.approx(1400.0 / 1400.0 * 1.08)
+    assert out.iloc[0]["currency"] == "USD"
+
+
+def test_mcp_screen_and_get_financials_accept_currency(monkeypatch):
+    # HIGH: currency must flow through the MCP tool surface end-to-end.
+    from src.globalfs import mcp_server
+    captured = {}
+    monkeypatch.setattr(query, "screen",
+                        lambda filters, **kw: captured.update(screen=kw) or pd.DataFrame())
+    monkeypatch.setattr(query, "get_financials",
+                        lambda c, m, y=None, **kw: captured.update(gf=kw) or pd.DataFrame())
+    mcp_server.screen({"market": "us"}, currency="JPY", period_type="FY", max_cat=5)
+    mcp_server.get_financials("320193", "us", currency="EUR")
+    assert captured["screen"]["currency"] == "JPY"
+    assert captured["screen"]["max_cat"] == 5
+    assert captured["gf"]["currency"] == "EUR"
+
+
 def test_to_currency_skips_rows_with_missing_currency(tmp_path):
     # M6: one NA-currency row must not kill the whole batch; it passes
     # through unconverted.

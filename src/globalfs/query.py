@@ -36,12 +36,17 @@ def _load() -> pd.DataFrame:
     return storage.read_parquet(path)
 
 
-def get_financials(company: str, market: str, years=None) -> pd.DataFrame:
+def get_financials(company: str, market: str, years=None, *,
+                   currency: str | None = None, rates_path=None) -> pd.DataFrame:
     """Canonical rows for one entity (match on entity_id OR name substring).
 
     An exact entity_id match wins outright; otherwise the name substring must
     resolve to exactly one entity — an ambiguous match raises with the list of
     candidates rather than silently concatenating mixed companies.
+
+    `currency` (optional) converts the as-reported NATIVE monetary fields to a
+    common report currency via to_currency() before returning; None leaves the
+    stored native values untouched.
     """
     if not str(company).strip():
         raise ValueError("company must be a non-empty entity_id or name substring")
@@ -61,12 +66,114 @@ def get_financials(company: str, market: str, years=None) -> pd.DataFrame:
                 f"— pass an entity_id to disambiguate")
     if years:
         df = df[df["fiscal_year"].isin(list(years))]
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    if currency:
+        df = to_currency(df, currency, rates_path=rates_path)
+    return df
 
 
-def screen(filters: dict) -> pd.DataFrame:
-    """Filter the canonical table with the filter DSL. Returns matching rows."""
+_CAT_COL = "AssetsEqLiabEquity_cat"
+
+
+def _normalize_currency(df: pd.DataFrame, target: str,
+                        rates_path=None) -> tuple[pd.DataFrame, pd.Series]:
+    """Convert every row's monetary fields to `target`, resiliently.
+
+    Unlike to_currency (which raises on a missing rate), this drives a batch:
+    a row whose currency is absent OR has no ECB rate is NOT converted, its
+    monetary columns are nulled (so a raw native number can't spuriously clear
+    a common-currency threshold), and it is marked in the returned boolean mask
+    so the caller can flag it. Never crashes the batch.
+    """
+    from src.globalfs import fx
+    out = df.copy()
+    failed = pd.Series(False, index=out.index)
+    bs = [c for c in _BS_FIELDS if c in out.columns]
+    flow = [c for c in _FLOW_FIELDS if c in out.columns]
+    for i, row in out.iterrows():
+        src = row.get("currency")
+        if pd.isna(src):
+            failed.at[i] = True
+            continue
+        if src == target:
+            continue                       # identity: no rate lookup needed
+        try:
+            for c in bs:
+                if pd.notna(row[c]):
+                    out.at[i, c] = fx.convert(
+                        row[c], src, target, stmt="BS",
+                        period_end=row.get("period_end"), period_start=None,
+                        rates_path=rates_path)
+            for c in flow:
+                if pd.notna(row[c]):
+                    out.at[i, c] = fx.convert(
+                        row[c], src, target, stmt="IS",
+                        period_end=row.get("period_end"),
+                        period_start=row.get("period_start"), rates_path=rates_path)
+        except Exception:                  # missing rate / bad window: don't crash
+            failed.at[i] = True
+            continue
+        out.at[i, "currency"] = target
+    for i in failed[failed].index:         # null unusable monetary values
+        for c in bs + flow:
+            out.at[i, c] = None
+    return out, failed
+
+
+def _quality_flags(df: pd.DataFrame, fx_failed: pd.Series) -> list[str]:
+    """Per-row ';'-joined quality tokens (empty string = clean).
+
+    balance_cat_high   — balance identity off by >10% (cat >= 100)
+    validation_missing — balance identity could not be computed (cat is NaN)
+    fx_missing         — row dropped from numeric compare: no usable FX rate
+    """
+    cat = df[_CAT_COL] if _CAT_COL in df.columns else None
+    flags = []
+    for i in df.index:
+        toks = []
+        if cat is not None:
+            c = cat.at[i]
+            if pd.isna(c):
+                toks.append("validation_missing")
+            elif c >= 100:
+                toks.append("balance_cat_high")
+        if bool(fx_failed.get(i, False)):
+            toks.append("fx_missing")
+        flags.append(";".join(toks))
+    return flags
+
+
+def screen(filters: dict, *, currency: str | None = "USD",
+           period_type: str | None = "FY", max_cat: float | None = None,
+           rates_path=None) -> pd.DataFrame:
+    """Filter the canonical table with the filter DSL. Returns matching rows.
+
+    Comparability guards (all overridable):
+      * currency    — convert every candidate's monetary fields to this report
+                      currency BEFORE numeric thresholds so native KRW/JPY/EUR
+                      values never rank against USD. Output carries `currency`
+                      (the report ccy) and `native_currency` (the original).
+                      None disables conversion (raw native values).
+      * period_type — DEFAULT 'FY': interim rows (HY/Q1/Q3) are CUMULATIVE
+                      year-to-date and would put a partial-year figure beside a
+                      full-year one. Pass None to include interim.
+      * quality     — low-quality rows are KEPT (warn-not-drop) but tagged in a
+                      `quality_flag` column. `max_cat` optionally gates rows by
+                      balance-identity bucket (drops cat > max_cat and NaN cat).
+    """
     df = _load()
+    if period_type is not None and "period_type" in df.columns:
+        df = df[df["period_type"] == period_type]
+    df = df.reset_index(drop=True)
+
+    if currency is not None and "currency" in df.columns:
+        df["native_currency"] = df["currency"]
+        df, fx_failed = _normalize_currency(df, currency, rates_path)
+    else:
+        fx_failed = pd.Series(False, index=df.index)
+
+    df["quality_flag"] = _quality_flags(df, fx_failed)
+
     for key, val in filters.items():
         # NOTE: `__` is reserved by the DSL — a hypothetical literal column
         # named `foo__bar` is unreachable for equality (rsplit always parses
@@ -85,6 +192,9 @@ def screen(filters: dict) -> pd.DataFrame:
                 f"the canonical fields (mapping.CANONICAL_FIELDS) plus the "
                 f"key/metadata columns of canonical/all.parquet")
         df = df[_OPS[op](df[col], val)] if op else df[df[col] == val]
+
+    if max_cat is not None and _CAT_COL in df.columns:
+        df = df[df[_CAT_COL] <= max_cat]   # NaN cat compares False -> dropped
     return df.reset_index(drop=True)
 
 
@@ -103,8 +213,8 @@ _BS_FIELDS = [
 ]
 _FLOW_FIELDS = [
     "Revenue", "CostOfRevenue", "GrossProfit", "OperatingExpenses",
-    "OperatingIncome", "NetIncome", "OCF", "ICF", "FinancingCF",
-    "CapEx", "DividendsPaid",
+    "OperatingIncome", "PretaxIncome", "IncomeTaxExpense", "NetIncome",
+    "OCF", "ICF", "FinancingCF", "CapEx", "DividendsPaid",
 ]
 
 

@@ -77,6 +77,40 @@ def test_cli_coverage_prints(monkeypatch, capsys):
     assert "us" in capsys.readouterr().out
 
 
+def test_cli_screen_passes_currency_period_and_maxcat(monkeypatch, capsys):
+    import src.globalfs.query as query
+    captured = {}
+
+    def fake_screen(filters, **kw):
+        captured.update(filters=filters, **kw)
+        return pd.DataFrame([{"entity_id": "1"}])
+
+    monkeypatch.setattr(query, "screen", fake_screen)
+    from src.globalfs.cli import main
+    main(["screen", '{"TotalAssets__gte": 100000000000}',
+          "--currency", "JPY", "--period-type", "all", "--max-cat", "5"])
+    assert captured["filters"] == {"TotalAssets__gte": 100000000000}
+    assert captured["currency"] == "JPY"
+    assert captured["period_type"] is None      # 'all' -> include interim
+    assert captured["max_cat"] == 5.0
+
+
+def test_cli_financials_passes_currency(monkeypatch, capsys):
+    import src.globalfs.query as query
+    captured = {}
+
+    def fake_gf(company, market, years=None, **kw):
+        captured.update(company=company, market=market, years=years, **kw)
+        return pd.DataFrame([{"entity_id": company}])
+
+    monkeypatch.setattr(query, "get_financials", fake_gf)
+    from src.globalfs.cli import main
+    main(["financials", "320193", "us", "--currency", "USD"])
+    assert captured["company"] == "320193"
+    assert captured["market"] == "us"
+    assert captured["currency"] == "USD"
+
+
 def test_cli_ingest_unknown_market_errors():
     from src.globalfs.cli import main
     with pytest.raises(SystemExit):
