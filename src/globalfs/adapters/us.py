@@ -2,12 +2,17 @@
 
 No download: reads the local secfsdstools cache (small_data/ in this repo) via
 the same collector chain as src/prudence_score.py, but stops BEFORE .present()
-so we keep raw joined native us-gaap tags. US emits FY only (10-K); 10-Q interim
-stays in the existing secfsdstools workflow, out of the canonical layer per spec.
+so we keep raw joined native tags (us-gaap OR ifrs -- see _concept_and_standard).
+US emits FY only (10-K/20-F/40-F); 10-Q interim stays in the existing
+secfsdstools workflow, out of the canonical layer per spec. 20-F/40-F are the
+foreign-private-issuer annual forms (e.g. Toyota/ASML 20-F, Nutrien/Suncor
+40-F); their qtrs/fp behavior is identical to 10-K.
 """
 from __future__ import annotations
 
 import calendar
+import re
+import warnings
 
 import pandas as pd
 
@@ -16,6 +21,11 @@ from src.globalfs.schema import coerce_fact_frame, validate_fact_frame
 
 # secfsdstools joined 'report' codes -> our stmt codes.
 _REPORT_TO_STMT = {"BS": "BS", "IS": "IS", "CF": "CF"}
+
+# A reporting currency is a bare ISO-4217-style 3-letter code (USD, JPY, CAD,
+# EUR). Non-monetary uoms secfsdstools stamps into num_df ('shares', 'pure',
+# compound units like 'USD/shares') never match.
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 def _iso(yyyymmdd) -> str | None:
@@ -77,6 +87,87 @@ def _drop_segment_and_partial_rows(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _select_dominant_currency(df: pd.DataFrame) -> pd.DataFrame:
+    """Per filing (adsh), keep only the dominant monetary currency's rows.
+
+    Foreign private issuers routinely tag BOTH their native reporting
+    currency AND a handful of USD convenience-translation facts in the same
+    filing (real case: Toyota FY2011-12 20-F, JPY dominant with a few USD
+    rows). extract_facts_for_cik no longer applies USDOnlyRawFilter (it would
+    delete ~100% of a CAD/JPY/EUR filer's rows), so both currencies survive
+    into this frame and the mapping layer cannot tell which is the "real"
+    one. Keep the currency with the most rows for that adsh; drop the rest.
+    Non-monetary uoms (shares, pure, ...) are never touched. A filing with
+    genuinely >1 monetary currency emits a UserWarning (visible, not silent)
+    naming the adsh, the kept currency, and the dropped currencies/counts.
+    """
+    if not len(df) or "uom" not in df.columns or "adsh" not in df.columns:
+        return df
+    is_monetary = df["uom"].astype(str).str.match(_CURRENCY_RE)
+    drop_idx = []
+    for adsh, g in df[is_monetary].groupby("adsh"):
+        counts = g["uom"].value_counts()
+        if len(counts) > 1:
+            dominant = counts.idxmax()
+            dropped = counts.drop(index=dominant).to_dict()
+            warnings.warn(
+                f"us adsh={adsh}: multiple monetary currencies in one filing "
+                f"(keeping {dominant}: {counts[dominant]} row(s); dropping "
+                f"{dropped})",
+                UserWarning,
+            )
+            drop_idx.extend(g.index[g["uom"] != dominant])
+    return df.drop(index=drop_idx) if drop_idx else df
+
+
+# FSDS num_df 'version' strings are 'us-gaap/YYYY' or 'ifrs/YYYY' (NEVER
+# 'ifrs-full/YYYY'); custom-tag rows carry version == adsh but those are
+# already removed upstream by OfficialTagsOnlyRawFilter, so any OTHER family
+# surviving into this frame is unexpected taxonomy drift, not a known case.
+# Full family zoo observed in real FSDS num_df 'version' (scan of 2020q1/
+# 2023q1/2025q1): us-gaap, srt, us-gaap-sup, srt-sup, dei, ifrs, plus
+# extension tags (version == adsh, removed upstream by
+# OfficialTagsOnlyRawFilter so they never reach here). srt (SEC Reporting
+# Taxonomy) and the -sup annual supplements are official us-gaap companions —
+# financial-sector filers tag monetary facts with them; their element names
+# were moved OUT of us-gaap, so bare-tag keys cannot collide with
+# mapping/us_gaap.csv rows. dei carries cover-page facts (shares outstanding
+# etc.) — bare tag, harmless if unmapped. Anything else stays fail-loud.
+_KNOWN_VERSION_FAMILIES = {
+    "us-gaap": "US-GAAP",
+    "us-gaap-sup": "US-GAAP",
+    "srt": "US-GAAP",
+    "srt-sup": "US-GAAP",
+    "dei": "US-GAAP",
+    "ifrs": "IFRS",
+}
+
+
+def _concept_and_standard(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Derive per-row (concept, accounting_standard) from num_df 'version'.
+
+    Per row, not per company: one filer (Toyota) spans both us-gaap and ifrs
+    across different fiscal years' filings, so this cannot be decided once
+    for the whole frame. ifrs rows get the mapping/esef.csv colon-form prefix
+    ('ifrs-full:' + tag); us-gaap rows keep the bare tag mapping/us_gaap.csv
+    expects. Missing 'version' column (the synthetic pre-FPI test fixtures
+    predate it) defaults every row to us-gaap/US-GAAP, matching the contract
+    those fixtures were written against -- mirrors the existing defensive
+    fallback in _drop_segment_and_partial_rows for the same reason.
+    """
+    if "version" not in df.columns:
+        return df["tag"], pd.Series("US-GAAP", index=df.index)
+    family = df["version"].astype(str).str.split("/", n=1).str[0]
+    unknown = sorted(set(family[~family.isin(_KNOWN_VERSION_FAMILIES)]))
+    if unknown:
+        raise ValueError(
+            f"us adapter: unknown taxonomy family/families in num_df 'version': {unknown}"
+        )
+    concept = df["tag"].where(family != "ifrs", "ifrs-full:" + df["tag"])
+    standard = family.map(_KNOWN_VERSION_FAMILIES)
+    return concept, standard
+
+
 def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
     """Reshape a secfsdstools joined DataFrame into a FactFrame.
 
@@ -92,6 +183,7 @@ def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
     df = df[df["fp"] == "FY"]
     df = df[df["report"].isin(_REPORT_TO_STMT)]
     df = _drop_segment_and_partial_rows(df)
+    df = _select_dominant_currency(df)
 
     # CRITICAL: build `out` on df's index. `pd.DataFrame()` followed by scalar
     # assignment creates a ZERO-ROW column, and every later Series assignment
@@ -111,11 +203,18 @@ def joined_to_facts(joined: pd.DataFrame) -> pd.DataFrame:
         None if stmt == "BS" else _fy_period_start(pe)
         for stmt, pe in zip(out["stmt"], ddate_iso)
     ]
-    out["concept"] = df["tag"]
+    concept, standard = _concept_and_standard(df)
+    out["concept"] = concept
     out["value"] = df["value"].astype(float)
-    out["currency"] = df["uom"].fillna("USD")
+    # No fillna("USD"): a null uom means secfsdstools handed us a fact with no
+    # known unit, and silently defaulting to USD would mislabel a non-USD
+    # filer's data. Fail loud instead.
+    if df["uom"].isna().any():
+        bad = df.loc[df["uom"].isna(), "adsh"].unique().tolist()[:5]
+        raise ValueError(f"us adapter: null uom on row(s) of adsh {bad}; cannot infer currency")
+    out["currency"] = df["uom"]
     out["consolidated"] = df["coreg"].fillna("") == ""   # main coreg == consolidated
-    out["accounting_standard"] = "US-GAAP"
+    out["accounting_standard"] = standard
     out["filing_date"] = df["filed"].map(_iso)
     # literal "/A" suffix match (10-K/A amendments), not a regex pattern
     out["is_amendment"] = df["form"].astype(str).str.contains("/A", na=False, regex=False)
@@ -140,14 +239,25 @@ class USAdapter(Adapter):
         return joined_to_facts(payload)
 
     def extract_facts_for_cik(self, cik: int) -> pd.DataFrame:
-        """Collect one company's 10-K joined data from the local cache -> facts."""
+        """Collect one company's 10-K/20-F/40-F joined data from the local
+        cache -> facts. 20-F/40-F are the foreign-private-issuer annual forms
+        (Toyota/ASML file 20-F, Nutrien/Suncor file 40-F)."""
         from secfsdstools.e_collector.companycollecting import CompanyReportCollector
-        from secfsdstools.u_usecases.bulk_loading import default_postloadfilter
+        from secfsdstools.e_filter.rawfiltering import (
+            MainCoregRawFilter, OfficialTagsOnlyRawFilter, ReportPeriodRawFilter,
+        )
 
         collector = CompanyReportCollector.get_company_collector(
-            ciks=[cik], forms_filter=["10-K"], stmt_filter=["BS", "IS", "CF"]
+            ciks=[cik], forms_filter=["10-K", "20-F", "40-F"], stmt_filter=["BS", "IS", "CF"]
         )
-        joined = default_postloadfilter(collector.collect()).join()
+        # NOT default_postloadfilter: that chain includes USDOnlyRawFilter,
+        # which deletes ~100% of a CAD/JPY/EUR reporter's rows (Suncor CAD,
+        # RBC CAD, Toyota JPY). Apply the same three filters explicitly and
+        # handle currency per-row in joined_to_facts instead
+        # (_select_dominant_currency).
+        raw = collector.collect()
+        raw = raw[ReportPeriodRawFilter()][MainCoregRawFilter()][OfficialTagsOnlyRawFilter()]
+        joined = raw.join()
         return joined_to_facts(_normalize_joined(joined))
 
 

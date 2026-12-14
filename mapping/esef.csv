@@ -38,3 +38,12 @@ esef,ifrs-full:CashFlowsFromUsedInFinancingActivities,FinancingCF,1,1
 esef,ifrs-full:PurchaseOfPropertyPlantAndEquipment,CapEx,1,-1
 esef,ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities,CapEx,2,-1
 esef,ifrs-full:DividendsPaid,DividendsPaid,1,-1
+esef,ifrs-full:DividendsPaidClassifiedAsFinancingActivities,DividendsPaid,2,-1
+esef,ifrs-full:DividendsPaidToEquityHoldersOfParentClassifiedAsFinancingActivities,DividendsPaid,2,-1
+esef,ifrs-full:DividendsPaidOrdinaryShares,DividendsPaid,3,-1
+esef,ifrs-full:CashFlowsFromUsedInOperations,OCF,2,1
+esef,ifrs-full:CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings,ShortTermDebt,2,1
+esef,ifrs-full:ShorttermBorrowings,ShortTermDebt,3,1
+esef,ifrs-full:NumberOfSharesIssued,SharesOutstanding,2,1
+esef,ifrs-full:BasicAndDilutedEarningsLossPerShare,EPS_basic,2,1
+esef,ifrs-full:IntangibleAssetsAndGoodwill,Intangibles,3,1

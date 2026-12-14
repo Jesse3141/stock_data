@@ -16,3 +16,4 @@ dependencies:
       - edinet-tools==0.7.1
       - xbrl-filings-api>=1.0
       - mcp>=1.0
+      - yfinance>=0.2

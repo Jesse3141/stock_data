@@ -218,6 +218,92 @@ _FLOW_FIELDS = [
 ]
 
 
+_MONETARY_FIELDS = set(_BS_FIELDS) | set(_FLOW_FIELDS)
+_DERIVED_MARGINS = {"GrossMargin", "OperatingMargin", "NetMargin"}
+
+
+def _resolve_company(df: pd.DataFrame, token) -> pd.Series:
+    """Boolean mask for one entity, matched like get_financials: an exact
+    entity_id wins outright; else a name substring that must resolve to exactly
+    one entity (ambiguous -> raise with the candidate list)."""
+    exact = df["entity_id"].astype(str) == str(token)
+    if exact.any():
+        return exact
+    name = df["entity_name"].str.contains(str(token), case=False, na=False)
+    pairs = {(str(i), str(n))
+             for i, n in zip(df.loc[name, "entity_id"], df.loc[name, "entity_name"])}
+    if len(pairs) > 1:
+        listing = "; ".join(f"{i} ({n})" for i, n in sorted(pairs))
+        raise ValueError(
+            f"company {token!r} matches multiple entities: {listing} "
+            f"— pass an entity_id to disambiguate")
+    return name
+
+
+def compare(metric: str, companies=None, market: str | None = None, years=None, *,
+            currency: str | None = "USD", period_type: str | None = "FY",
+            consolidated: bool | None = True, rates_path=None,
+            label: str = "entity_name") -> pd.DataFrame:
+    """Company x fiscal-year matrix for ONE metric — the comparative view.
+
+    Where get_financials() is one company (all columns) and screen() is a
+    one-row-per-company snapshot, this is many companies ACROSS the timeline for
+    a single metric: rows = entities (by `label`), columns = fiscal_year
+    ascending, cells = `metric`. Plot-ready — `compare('Revenue').T.plot()` puts
+    years on the x-axis, one line per company.
+
+    * metric       — any canonical column, or a derived margin (GrossMargin /
+                     OperatingMargin / NetMargin, computed on demand).
+    * companies    — entity_id or unique name substring, or a list of them;
+                     None = every entity in scope. Ambiguous substring raises.
+    * market       — restrict to one market ('us'/'eu'/...).
+    * years        — optional iterable of fiscal_years to keep.
+    * currency     — normalize MONETARY metrics to this ccy first (default USD)
+                     so native EUR/KRW/JPY never sits beside USD; None = native.
+                     Ratio/per-share metrics are currency-invariant and skipped.
+    * period_type  — default 'FY' (interim rows are cumulative YTD); 'all'/None
+                     includes interim.
+    * consolidated — default True: keep group-consolidated rows so a parent-only
+                     (OFS) row can't duplicate an (entity, year) cell.
+    """
+    df = _load()
+    if market is not None:
+        df = df[df["market"] == market]
+    if (period_type is not None and str(period_type).lower() not in ("all", "none")
+            and "period_type" in df.columns):
+        df = df[df["period_type"] == period_type]
+    if consolidated is not None and "consolidated" in df.columns:
+        df = df[df["consolidated"] == consolidated]
+    if companies is not None:
+        tokens = [companies] if isinstance(companies, str) else list(companies)
+        mask = pd.Series(False, index=df.index)
+        for tok in tokens:
+            mask = mask | _resolve_company(df, tok)
+        df = df[mask]
+
+    # Currency normalization only makes sense for monetary metrics. Use the
+    # resilient batch normalizer (nulls a row with no usable FX rate rather than
+    # crashing the whole panel).
+    if currency and metric in _MONETARY_FIELDS:
+        df, _ = _normalize_currency(df, currency, rates_path=rates_path)
+    if metric in _DERIVED_MARGINS:
+        df = with_margins(df)
+
+    if metric not in df.columns:
+        known = [c for c in df.columns
+                 if c in _MONETARY_FIELDS or c in _DERIVED_MARGINS
+                 or c in ("NetIncome", "EPS_basic", "SharesOutstanding")]
+        raise ValueError(f"unknown metric {metric!r}; try one of {sorted(known)} "
+                         f"or any canonical column")
+    if years:
+        df = df[df["fiscal_year"].isin(list(years))]
+
+    panel = df.pivot_table(index=label, columns="fiscal_year", values=metric,
+                           aggfunc="first")
+    panel.columns.name = "fiscal_year"
+    return panel
+
+
 def with_margins(df: pd.DataFrame) -> pd.DataFrame:
     """Add GrossMargin / OperatingMargin / NetMargin columns.
 
@@ -305,3 +391,39 @@ def to_currency(df: pd.DataFrame, target: str,
                     period_start=row["period_start"], rates_path=rates_path)
         out.at[i, "currency"] = target
     return out
+
+
+def attach_prices(df: pd.DataFrame, prices_path=None) -> pd.DataFrame:
+    """Left-join cached latest-close price/market_cap onto a query result.
+
+    The price cache is keyed by `global_id` (= '<market>:<entity_id>'); canonical
+    rows carry `market` + `entity_id`, so we synthesise the join key here. Adds
+    `yf_price`, `yf_currency`, `yf_market_cap`, `yf_as_of` columns.
+
+    OFFLINE CONTRACT: this NEVER fetches. If the cache file is absent it is a
+    no-op — the frame is returned unchanged (a message is logged) so the query
+    path works without a network or a populated cache. Populate the cache first
+    with `python -m src.globalfs prices`.
+    """
+    from pathlib import Path
+    from src.globalfs import prices, registry
+
+    path = Path(prices_path) if prices_path is not None else prices.DEFAULT_PRICES_PATH
+    if not path.exists():
+        import logging
+        logging.getLogger("globalfs.query").info(
+            "attach_prices: no price cache at %s — returning frame unchanged; "
+            "run `python -m src.globalfs prices` to populate", path)
+        return df
+    if df.empty or "market" not in df.columns or "entity_id" not in df.columns:
+        return df
+    px = prices.load_prices(path)[
+        ["global_id", "price", "currency", "market_cap", "as_of_date"]
+    ].rename(columns={
+        "price": "yf_price", "currency": "yf_currency",
+        "market_cap": "yf_market_cap", "as_of_date": "yf_as_of",
+    })
+    out = df.copy()
+    out["global_id"] = [registry.make_global_id(m, e)
+                        for m, e in zip(out["market"], out["entity_id"])]
+    return out.merge(px, on="global_id", how="left")

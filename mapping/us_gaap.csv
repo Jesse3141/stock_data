@@ -3,6 +3,8 @@ us_gaap,Revenues,Revenue,1,1
 us_gaap,RevenueFromContractWithCustomerExcludingAssessedTax,Revenue,2,1
 us_gaap,RevenueFromContractWithCustomerIncludingAssessedTax,Revenue,3,1
 us_gaap,SalesRevenueNet,Revenue,4,1
+us_gaap,RevenuesNetOfInterestExpense,Revenue,5,1
+us_gaap,RegulatedAndUnregulatedOperatingRevenue,Revenue,6,1
 us_gaap,CostOfRevenue,CostOfRevenue,1,1
 us_gaap,CostOfGoodsAndServicesSold,CostOfRevenue,2,1
 us_gaap,CostOfGoodsSold,CostOfRevenue,3,1
@@ -41,6 +43,7 @@ us_gaap,StockholdersEquity,EquityAttributableToParent,1,1
 us_gaap,MinorityInterest,NonControllingInterest,1,1
 us_gaap,CommonStockSharesOutstanding,SharesOutstanding,1,1
 us_gaap,NetCashProvidedByUsedInOperatingActivities,OCF,1,1
+us_gaap,NetCashProvidedByUsedInOperatingActivitiesContinuingOperations,OCF,2,1
 us_gaap,NetCashProvidedByUsedInInvestingActivities,ICF,1,1
 us_gaap,NetCashProvidedByUsedInFinancingActivities,FinancingCF,1,1
 us_gaap,PaymentsToAcquirePropertyPlantAndEquipment,CapEx,1,-1

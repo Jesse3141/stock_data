@@ -1,4 +1,6 @@
 """Unit tests for the CSV-driven mapping engine."""
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -501,3 +503,279 @@ def test_map_facts_to_canonical_flags_sign_violation():
     facts = _facts([_base("Revenues", -5.0)])  # Revenue expected '+' -> violation
     with pytest.warns(UserWarning, match="sign violation"):
         mapping.map_facts_to_canonical(facts)
+
+
+# --------------------------------------------------------------------------- #
+# Core-field coverage gaps (real hits: Air Products CIK 2969 missing OCF,
+# American Express CIK 4962 + American Water Works CIK 1410636 missing
+# Revenue). Each filer reports a legitimate top-line/OCF concept that had no
+# mapping row, so map_facts_to_canonical warned "missing core field(s)" on
+# every filing despite the data being present in the native facts.
+# --------------------------------------------------------------------------- #
+def test_us_ocf_maps_from_continuing_operations_variant():
+    # Air Products tags OCF as NetCashProvidedByUsedInOperatingActivities-
+    # ContinuingOperations instead of the plain NetCashProvidedByUsedIn-
+    # OperatingActivities the CSV already covered (prio 1).
+    facts = _facts([
+        _base("NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+              2_969_900.0, stmt="CF"),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["OCF"] == 2_969_900.0
+
+
+def test_us_ocf_plain_tag_still_wins_over_continuing_operations_variant():
+    # Priority order: NetCashProvidedByUsedInOperatingActivities (prio 1) beats
+    # the ContinuingOperations variant (prio 2) when a filer reports both.
+    facts = _facts([
+        _base("NetCashProvidedByUsedInOperatingActivities", 100.0, stmt="CF"),
+        _base("NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+              999.0, stmt="CF"),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["OCF"] == 100.0
+
+
+def test_us_revenue_maps_from_revenues_net_of_interest_expense():
+    # American Express (a financial-sector filer) has no Revenues/SalesRevenue-
+    # Net/RevenueFromContractWithCustomer* tag; its top line is
+    # RevenuesNetOfInterestExpense.
+    facts = _facts([_base("RevenuesNetOfInterestExpense", 60_515_000_000.0)])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["Revenue"] == 60_515_000_000.0
+
+
+def test_us_revenue_maps_from_regulated_and_unregulated_operating_revenue():
+    # American Water Works (a regulated utility) tags revenue as Regulated-
+    # AndUnregulatedOperatingRevenue rather than any of the generic tags.
+    facts = _facts([_base("RegulatedAndUnregulatedOperatingRevenue", 4_234_000_000.0)])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["Revenue"] == 4_234_000_000.0
+
+
+def test_us_revenue_standard_tag_still_wins_over_sector_variants():
+    # A normal filer that DOES report Revenues (prio 1) must keep it; the new
+    # financial/utility fallbacks (prio 5/6) never override the standard tag.
+    facts = _facts([
+        _base("Revenues", 1000.0),
+        _base("RevenuesNetOfInterestExpense", 42.0),
+        _base("RegulatedAndUnregulatedOperatingRevenue", 43.0),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    assert resolved["Revenue"] == 1000.0
+
+
+def test_map_facts_to_canonical_no_core_field_warning_for_amex_style_filer():
+    # Regression for the CIK 4962 warning: a bank/financial filer with
+    # RevenuesNetOfInterestExpense + the other core fields must NOT trigger
+    # "missing core field(s)" for Revenue any more.
+    facts = _facts([
+        _base("RevenuesNetOfInterestExpense", 60_515_000_000.0),
+        _base("NetIncomeLoss", 8_374_000_000.0),
+        _base("Assets", 261_108_000_000.0, stmt="BS"),
+        _base("StockholdersEquity", 28_057_000_000.0, stmt="BS"),
+        _base("NetCashProvidedByUsedInOperatingActivities", 18_559_000_000.0, stmt="CF"),
+    ])
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        mapping.map_facts_to_canonical(facts)
+    assert not any("missing core field" in str(w.message) for w in wrec)
+
+
+# --------------------------------------------------------------------------- #
+# Core-field gap closures: NetIncome-from-pretax-minus-tax, Equity-from-
+# balance-sheet-identity, extended us_gaap TotalLiabilities sum, bank-formula
+# Revenue, and REIT single-concept Revenue (audit batch closing 97/122
+# "missing core field(s)" warnings across the 497-company US ingest).
+# --------------------------------------------------------------------------- #
+
+def _empty_resolved():
+    return {f: np.nan for f in mapping.CANONICAL_FIELDS}
+
+
+def test_derive_net_income_from_pretax_minus_tax():
+    # Target-style filer: only PretaxIncome + IncomeTaxExpense tagged, no bare
+    # NetIncomeLoss/ProfitLoss. NetIncome = PretaxIncome - IncomeTaxExpense.
+    resolved = _empty_resolved()
+    resolved["PretaxIncome"] = 9_251.0
+    resolved["IncomeTaxExpense"] = 2_305.0
+    out = mapping.apply_derivations(resolved)
+    assert out["NetIncome"] == pytest.approx(6_946.0)  # real Target FY2021 net income ($M)
+
+
+def test_derive_net_income_does_not_overwrite_reported_value():
+    # A directly-reported NetIncomeLoss/ProfitLoss (via resolve_fields) is
+    # authoritative; the pretax-minus-tax arithmetic must never override it.
+    resolved = _empty_resolved()
+    resolved["NetIncome"] = 100.0
+    resolved["PretaxIncome"] = 150.0
+    resolved["IncomeTaxExpense"] = 999.0  # would give a wildly different result
+    out = mapping.apply_derivations(resolved)
+    assert out["NetIncome"] == 100.0
+
+
+def test_derive_net_income_requires_both_pretax_and_tax():
+    # Only PretaxIncome present (no IncomeTaxExpense tag) -> must not fire.
+    resolved = _empty_resolved()
+    resolved["PretaxIncome"] = 150.0
+    out = mapping.apply_derivations(resolved)
+    assert pd.isna(out["NetIncome"])
+
+
+def test_derive_equity_from_balance_sheet_identity():
+    # WEC Energy Group-style filer: never tags StockholdersEquity at all, but
+    # both TotalAssets and TotalLiabilities are present (the latter itself via
+    # _derive_total_liabilities). Equity = Assets - Liabilities.
+    resolved = _empty_resolved()
+    resolved["TotalAssets"] = 1000.0
+    resolved["TotalLiabilities"] = 600.0
+    out = mapping.apply_derivations(resolved)
+    assert out["Equity"] == pytest.approx(400.0)
+
+
+def test_derive_equity_from_balance_sheet_chains_after_liabilities_sum():
+    # End-to-end: LiabilitiesCurrent + LiabilitiesNoncurrent (us_gaap) sum into
+    # TotalLiabilities first, then Equity = Assets - (derived) TotalLiabilities.
+    resolved = _empty_resolved()
+    resolved["TotalAssets"] = 1000.0
+    facts = _facts([
+        _base("LiabilitiesCurrent", 250.0, stmt="BS"),
+        _base("LiabilitiesNoncurrent", 350.0, stmt="BS"),
+    ])
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["TotalLiabilities"] == pytest.approx(600.0)
+    assert out["Equity"] == pytest.approx(400.0)
+
+
+def test_derive_equity_does_not_overwrite_reported_value():
+    # A directly-reported Equity (e.g. StockholdersEquity...IncludingPortion-
+    # AttributableToNoncontrollingInterest) is authoritative over the identity.
+    resolved = _empty_resolved()
+    resolved["Equity"] = 350.0
+    resolved["TotalAssets"] = 1000.0
+    resolved["TotalLiabilities"] = 600.0  # identity would give 400.0
+    out = mapping.apply_derivations(resolved)
+    assert out["Equity"] == 350.0
+
+
+def test_derive_equity_requires_both_assets_and_liabilities():
+    resolved = _empty_resolved()
+    resolved["TotalAssets"] = 1000.0  # no TotalLiabilities
+    out = mapping.apply_derivations(resolved)
+    assert pd.isna(out["Equity"])
+
+
+def test_derive_total_liabilities_from_current_plus_noncurrent_us_gaap():
+    # WEC Energy Group tags LiabilitiesCurrent + LiabilitiesNoncurrent but no
+    # bare Liabilities total (same pattern already covered for esef).
+    facts = _facts([
+        _base("LiabilitiesCurrent", 3_500.0, stmt="BS"),
+        _base("LiabilitiesNoncurrent", 12_800.0, stmt="BS"),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["TotalLiabilities"] == pytest.approx(16_300.0)
+
+
+def test_derive_total_liabilities_us_gaap_requires_both_components():
+    facts = _facts([_base("LiabilitiesCurrent", 3_500.0, stmt="BS")])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert pd.isna(out["TotalLiabilities"])
+
+
+def test_derive_bank_revenue_from_net_interest_plus_noninterest_income():
+    # US Bancorp-style filer: no Revenues/SalesRevenueNet tag at all; top line
+    # is net interest income + noninterest income (bank/thrift convention).
+    facts = _facts([
+        _base("InterestIncomeExpenseNet", 12_500_000_000.0),
+        _base("NoninterestIncome", 15_513_000_000.0),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["Revenue"] == pytest.approx(28_013_000_000.0)  # ~USB FY2023
+
+
+def test_derive_bank_revenue_does_not_overwrite_reported_revenue():
+    # A filer that DOES report a standard Revenues tag keeps it; the bank
+    # formula must never override a directly-reported top line.
+    facts = _facts([
+        _base("Revenues", 1000.0),
+        _base("InterestIncomeExpenseNet", 500.0),
+        _base("NoninterestIncome", 700.0),  # would give 1200.0 if it fired
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["Revenue"] == 1000.0
+
+
+def test_derive_bank_revenue_requires_both_components():
+    # Only net interest income tagged, no NoninterestIncome -> must not fire.
+    facts = _facts([_base("InterestIncomeExpenseNet", 500.0)])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert pd.isna(out["Revenue"])
+
+
+def test_derive_reit_revenue_from_operating_lease_lease_income():
+    # Equity Residential-style filer (post-ASC-842): total revenue line is
+    # tagged OperatingLeaseLeaseIncome, no Revenues/RevenueFromContract* tag.
+    facts = _facts([_base("OperatingLeaseLeaseIncome", 2_980_108_000.0)])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["Revenue"] == pytest.approx(2_980_108_000.0)  # real Equity Residential FY2024
+
+
+def test_derive_reit_revenue_falls_back_to_pre_842_concept():
+    # Invitation Homes FY2020 (transition-era filer) tags the older pre-842
+    # OperatingLeasesIncomeStatementLeaseRevenue concept instead.
+    facts = _facts([_base("OperatingLeasesIncomeStatementLeaseRevenue", 1_822_828_000.0)])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["Revenue"] == pytest.approx(1_822_828_000.0)
+
+
+def test_derive_reit_revenue_does_not_overwrite_reported_revenue():
+    facts = _facts([
+        _base("Revenues", 1000.0),
+        _base("OperatingLeaseLeaseIncome", 42.0),
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["Revenue"] == 1000.0
+
+
+def test_derive_bank_revenue_wins_over_reit_tag_for_bank_with_leasing_subsidiary():
+    # KeyCorp/Regions-style filer: a bank that ALSO carries a small
+    # OperatingLeaseLeaseIncome tag for an equipment-leasing subsidiary. The
+    # bank formula must fire first and win; the REIT single-concept fallback
+    # must never clobber it with the much smaller subsidiary figure.
+    facts = _facts([
+        _base("InterestIncomeExpenseNet", 2_000_000_000.0),
+        _base("NoninterestIncome", 900_000_000.0),
+        _base("OperatingLeaseLeaseIncome", 55_000_000.0),  # leasing subsidiary only
+    ])
+    resolved = mapping.resolve_fields(facts, "us_gaap")
+    out = mapping.apply_derivations(resolved, facts=facts, taxonomy="us_gaap")
+    assert out["Revenue"] == pytest.approx(2_900_000_000.0)
+
+
+def test_map_facts_to_canonical_no_core_field_warning_for_bank_style_filer():
+    # End-to-end regression: a US Bancorp-style bank filer with net interest
+    # income + noninterest income + the other core fields must not trigger
+    # "missing core field(s)" for Revenue any more.
+    facts = _facts([
+        _base("InterestIncomeExpenseNet", 12_500_000_000.0),
+        _base("NoninterestIncome", 15_513_000_000.0),
+        _base("IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+              7_500_000_000.0),
+        _base("IncomeTaxExpenseBenefit", 1_700_000_000.0),
+        _base("Assets", 680_000_000_000.0, stmt="BS"),
+        _base("LiabilitiesCurrent", 0.0, stmt="BS"),
+        _base("LiabilitiesNoncurrent", 620_000_000_000.0, stmt="BS"),
+        _base("NetCashProvidedByUsedInOperatingActivities", 9_000_000_000.0, stmt="CF"),
+    ])
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        mapping.map_facts_to_canonical(facts)
+    assert not any("missing core field" in str(w.message) for w in wrec)

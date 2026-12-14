@@ -3,11 +3,19 @@
     python -m src.globalfs ingest <market> --years 2021-2025 [--universe NAME]
     python -m src.globalfs map
     python -m src.globalfs coverage
+    python -m src.globalfs screen '<filter DSL JSON>' [--currency CCY] [--period-type PT] [--max-cat N]
+    python -m src.globalfs screen --archetype {fast_growers,stalwarts,cyclicals} [--market MKT] [--out PATH]
+    python -m src.globalfs prices [--market MKT] [--universe NAME] [--out PATH]
     python -m src.globalfs retry <market>
 
 The CLI stays thin: ingest orchestrates one market's fetch/extract loop honoring
 the ingest state (resume/skip/quarantine) and daily budget; map/coverage delegate
-to pipeline; retry requeues non-quarantined failures for the next ingest.
+to pipeline; prices fetches yfinance latest-close into knowledge/prices.parquet
+(the only network-touching read path — query/screen only ever read that cache);
+retry requeues non-quarantined failures for the next ingest. `screen` is one
+verb over two backends: a bare filter-DSL argument goes to query.screen (the
+generic threshold filter), `--archetype` goes to screening.py's Peter Lynch
+fast_growers/stalwarts/cyclicals screens over Lynch-style computed metrics.
 """
 from __future__ import annotations
 
@@ -94,10 +102,19 @@ def _ingest_us(years: tuple[int, int]) -> None:
         try:
             facts = ad.extract_facts_for_cik(int(local_id))
             facts = facts[facts["fiscal_year"].between(years[0], years[1])]
+            if len(facts) == 0:
+                # Not a bug: e.g. the CIK has filings, just none in the
+                # requested year range. Mirror the market loop's _is_empty ->
+                # "empty" path so a zero-row extract is never recorded "ok".
+                state.record(key, "empty")
+                print(f"[us] cik={key} empty: no facts extracted")
+                continue
             _append_facts("us", facts)
             state.record(key, "ok")
         except Exception as exc:     # per-CIK isolation: one break never kills the run
-            state.record(key, "failed", reason=_classify_error(exc))
+            reason = _classify_error(exc)
+            print(f"[us] cik={key} FAILED: {reason}: {exc}")
+            state.record(key, "failed", reason=reason)
         finally:
             state.save()
 
@@ -145,13 +162,45 @@ def _is_empty(payload) -> bool:
     return rows is None or (hasattr(rows, "__len__") and len(rows) == 0)
 
 
+# secfsdstools raises plain ValueError("No objects to concatenate") (from
+# pd.concat on an empty list of bags) when a CIK has zero matching reports --
+# e.g. no 10-K/20-F/40-F on file for the requested forms. That is a
+# ValueError by class, so the class-name check below would mislabel it
+# "validation"; check the message FIRST so it surfaces as "empty_data"
+# (retriable-visible) instead of masquerading as a real data-quality bug.
+_EMPTY_DATA_MARKERS = ("no report", "no data", "empty", "no objects to concatenate")
+
+
 def _classify_error(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _EMPTY_DATA_MARKERS):
+        return "empty_data"
     name = type(exc).__name__.lower()
     if "value" in name or "validation" in name:
         return "validation"
     if "parse" in name:
         return "parse"
     return "fetch"
+
+
+_ARCHETYPE_SUMMARY_COLUMNS = {
+    "fast_growers": ["entity_id", "entity_name", "market", "growth", "pe", "peg",
+                     "debt_to_equity", "flags"],
+    "stalwarts": ["entity_id", "entity_name", "market", "growth", "dividend_years",
+                 "pe", "div_adj_peg", "flags"],
+    "cyclicals": ["entity_id", "entity_name", "market", "inventory_signal",
+                 "survives_downturn", "pe", "pe_note", "flags"],
+}
+
+
+def _print_archetype_summary(archetype: str, out) -> None:
+    """Readable subset table for a screening.py archetype result; the full
+    frame (all metrics columns) is only ever written via --out."""
+    if out.empty:
+        print(f"{archetype}: no matches")
+        return
+    cols = [c for c in _ARCHETYPE_SUMMARY_COLUMNS[archetype] if c in out.columns]
+    print(out[cols].to_string(index=False))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -173,13 +222,26 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("coverage")
 
     psc = sub.add_parser("screen")
-    psc.add_argument("filters", help='JSON filter DSL, e.g. \'{"TotalAssets__gte": 1e11}\'')
+    psc.add_argument("filters", nargs="?", default=None,
+                     help='JSON filter DSL, e.g. \'{"TotalAssets__gte": 1e11}\' '
+                          '(generic screen; omit when using --archetype)')
     psc.add_argument("--currency", default="USD",
-                     help="report currency for numeric comparisons (default USD)")
+                     help="report currency for numeric comparisons (default USD; "
+                          "generic screen only)")
     psc.add_argument("--period-type", default="FY",
-                     help="period filter (default FY; 'all'/'none' includes interim)")
+                     help="period filter (default FY; 'all'/'none' includes interim; "
+                          "generic screen only)")
     psc.add_argument("--max-cat", type=float, default=None,
-                     help="optional balance-identity quality gate (drops cat > N)")
+                     help="optional balance-identity quality gate (drops cat > N; "
+                          "generic screen only)")
+    psc.add_argument("--archetype", default=None,
+                     choices=["fast_growers", "stalwarts", "cyclicals"],
+                     help="Peter Lynch archetype screen (screening.py) instead of "
+                          "the generic filter DSL")
+    psc.add_argument("--market", default=None, choices=_MARKETS,
+                     help="restrict the archetype screen to one market")
+    psc.add_argument("--out", default=None,
+                     help="write the full archetype screen result to this CSV path")
 
     pfin = sub.add_parser("financials")
     pfin.add_argument("company")
@@ -187,6 +249,14 @@ def main(argv: list[str] | None = None) -> None:
     pfin.add_argument("--years", default=None)
     pfin.add_argument("--currency", default=None,
                       help="convert native monetary fields to this currency")
+
+    pp = sub.add_parser("prices")
+    pp.add_argument("--market", default=None, choices=_MARKETS,
+                    help="only price this market's entities (default: all)")
+    pp.add_argument("--universe", default=None,
+                    help="named universe file to price instead of the whole registry")
+    pp.add_argument("--out", default=None,
+                    help="output parquet path (default knowledge/prices.parquet)")
 
     pr = sub.add_parser("retry")
     pr.add_argument("market")
@@ -206,13 +276,27 @@ def main(argv: list[str] | None = None) -> None:
         rep = pipeline.coverage_report()
         print(rep.to_string(index=False))
     elif args.cmd == "screen":
-        import json
-        from src.globalfs import query
-        pt = None if str(args.period_type).lower() in ("all", "none", "") \
-            else args.period_type
-        out = query.screen(json.loads(args.filters), currency=args.currency,
-                           period_type=pt, max_cat=args.max_cat)
-        print(out.to_string(index=False))
+        if args.archetype:
+            from src.globalfs import screening
+            m = screening.load_metrics(market=args.market)
+            fn = {"fast_growers": screening.fast_growers,
+                  "stalwarts": screening.stalwarts,
+                  "cyclicals": screening.cyclicals}[args.archetype]
+            out = fn(m)
+            _print_archetype_summary(args.archetype, out)
+            if args.out:
+                out.to_csv(args.out, index=False)
+                print(f"wrote {len(out)} row(s) to {args.out}")
+        else:
+            import json
+            from src.globalfs import query
+            if not args.filters:
+                p.error("screen requires either a filter-DSL argument or --archetype")
+            pt = None if str(args.period_type).lower() in ("all", "none", "") \
+                else args.period_type
+            out = query.screen(json.loads(args.filters), currency=args.currency,
+                               period_type=pt, max_cat=args.max_cat)
+            print(out.to_string(index=False))
     elif args.cmd == "financials":
         from src.globalfs import query
         years = None
@@ -222,6 +306,12 @@ def main(argv: list[str] | None = None) -> None:
         out = query.get_financials(args.company, args.market, years,
                                    currency=args.currency)
         print(out.to_string(index=False))
+    elif args.cmd == "prices":
+        from src.globalfs import prices
+        entities = prices.select_entities(market=args.market, universe=args.universe)
+        px = prices.fetch_prices(entities)
+        out_path = prices.save_prices(px, path=args.out)
+        print(f"wrote {len(px)} price(s) for {len(entities)} entities to {out_path}")
     elif args.cmd == "retry":
         # Requeue only non-quarantined failures; quarantined keys stay skipped.
         # --reset-empty additionally reopens terminal 'empty' records (operator

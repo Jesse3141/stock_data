@@ -72,6 +72,13 @@ EXPECTED_SIGN = {
 _MAPPING_COLUMNS = ["taxonomy", "native_concept", "canonical_field", "priority", "weight"]
 _cache: dict[str, pd.DataFrame] = {}
 
+# The fields a canonical row is useless without. No threshold config -- any
+# one of these missing after resolve is worth an operator's attention, every
+# time. Checked once per (entity, fiscal_year, period_type, consolidated) key
+# in map_facts_to_canonical, never per filing (that would spam on every
+# amendment).
+_CORE_FIELDS = ["Revenue", "NetIncome", "TotalAssets", "Equity", "OCF"]
+
 
 def load_mapping_table(taxonomy: str) -> pd.DataFrame:
     """Load and cache mapping/<taxonomy>.csv. Validates columns and values."""
@@ -211,6 +218,24 @@ def _derive_pretax_income(r: dict, ctx: DerivationContext) -> None:
         r["PretaxIncome"] = r["NetIncome"] + r["IncomeTaxExpense"]
 
 
+# Mirror image of _derive_pretax_income: some filers (Target, Sysco, Booking
+# Holdings, Paychex, Edwards Lifesciences, Rollins, Thermo Fisher, ...) tag
+# IncomeLossFromContinuingOperations...NoncontrollingInterest (-> PretaxIncome)
+# and IncomeTaxExpenseBenefit but never a bare NetIncomeLoss/ProfitLoss tag —
+# only a "...AvailableToCommonStockholdersBasic" variant, which is NOT mapped
+# to NetIncome because for filers WITH preferred dividends/NCI it is a smaller
+# number than true (including-NCI) net income and would silently understate
+# it. PretaxIncome is already on the including-NCI basis (see the comment
+# above and in resolve_fields), so subtracting tax reconstructs NetIncome on
+# the same including-NCI basis the rest of the pipeline expects. Verified
+# against reported figures for Target FY2021 ($6.946B), Sysco FY2021
+# ($524.2M), and Booking Holdings FY2024 ($5.882B) -- all exact.
+def _derive_net_income(r: dict, ctx: DerivationContext) -> None:
+    if (pd.isna(r["NetIncome"]) and pd.notna(r["PretaxIncome"])
+            and pd.notna(r["IncomeTaxExpense"])):
+        r["NetIncome"] = r["PretaxIncome"] - r["IncomeTaxExpense"]
+
+
 # Per-taxonomy component lists for summed fields. Task 11 extends these when it
 # completes the mapping CSVs (kifrs/jppfs component names noted there).
 # Concept-name form MUST match what each adapter emits into the fact frame:
@@ -263,8 +288,11 @@ def _derive_capex(r: dict, ctx: DerivationContext) -> None:
 # AssetsEqLiabEquity_cat can never bucket. Unlike the sibling sums above, a
 # DIRECTLY-reported total is authoritative and wins over the arithmetic, and
 # BOTH components must be present — a lone CurrentLiabilities is not a total.
+# us_gaap: WEC Energy Group (and similar utilities) tag LiabilitiesCurrent +
+# LiabilitiesNoncurrent but never a bare Liabilities total; same pattern.
 _TOTAL_LIABILITIES_COMPONENTS: dict[str, list[str]] = {
     "esef": ["ifrs-full:CurrentLiabilities", "ifrs-full:NoncurrentLiabilities"],
+    "us_gaap": ["LiabilitiesCurrent", "LiabilitiesNoncurrent"],
 }
 
 
@@ -277,16 +305,93 @@ def _derive_total_liabilities(r: dict, ctx: DerivationContext) -> None:
         r["TotalLiabilities"] = float(sum(vals))
 
 
+# Balance-sheet identity fallback: Equity = TotalAssets - TotalLiabilities.
+# Only fires when Equity is not directly reported (e.g. WEC Energy Group,
+# which never tags StockholdersEquity[IncludingPortionAttributableTo...] at
+# all) and BOTH TotalAssets and TotalLiabilities are available -- the latter
+# frequently via _derive_total_liabilities just above, which must run first.
+# Assets == Liabilities + Equity is the fundamental accounting identity, not
+# an approximation, so this is safe whenever both inputs are present; it is
+# still gated on non-null inputs and never overrides a directly-reported
+# Equity value. Verified against WEC Energy Group FY2019 and FY2024: the
+# derived value matches (Assets - Liabilities) exactly and independently
+# matches summing CommonStock + AdditionalPaidInCapital + RetainedEarnings +
+# AOCI + PreferredStock + NonControllingInterest line items.
+def _derive_equity_from_balance_sheet(r: dict, ctx: DerivationContext) -> None:
+    if (pd.isna(r["Equity"]) and pd.notna(r["TotalAssets"])
+            and pd.notna(r["TotalLiabilities"])):
+        r["Equity"] = r["TotalAssets"] - r["TotalLiabilities"]
+
+
+# Bank/thrift filers routinely report NO single "total revenue" tag at all;
+# their income statement leads with gross interest income, interest expense,
+# net interest income, and noninterest income as separate lines. The industry
+# convention for "total revenue" is net interest income + noninterest income
+# (NOT gross interest income + noninterest income, which double-counts the
+# interest expense side and overstates revenue by the interest-expense
+# amount). Gated on BOTH tags being present natively; the co-occurrence of
+# InterestIncomeExpenseNet + NoninterestIncome is itself a strong bank/thrift
+# signal (non-financial filers essentially never tag NoninterestIncome).
+# Verified against reported FY2024 total revenue: US Bancorp ~$27.3B, M&T
+# Bank ~$9.3B, Bank of NY Mellon ~$18.6B, Capital One ~$39.1B -- all in line
+# with public figures.
+_BANK_REVENUE_COMPONENTS = {"us_gaap": ("InterestIncomeExpenseNet", "NoninterestIncome")}
+
+
+def _derive_bank_revenue(r: dict, ctx: DerivationContext) -> None:
+    if pd.notna(r["Revenue"]):
+        return
+    comps = _BANK_REVENUE_COMPONENTS.get(ctx.taxonomy or "")
+    if not comps:
+        return
+    vals = [ctx.native(c) for c in comps]
+    if all(pd.notna(v) for v in vals):
+        r["Revenue"] = float(sum(vals))
+
+
+# Real-estate filers whose entire business is lease income (residential
+# REITs such as Equity Residential, Invitation Homes) tag their total revenue
+# line as OperatingLeaseLeaseIncome (post-ASC-842 filers) or
+# OperatingLeasesIncomeStatementLeaseRevenue (pre-842/transition filers), and
+# report NO Revenues/RevenueFromContractWithCustomer tag at all. This is a
+# single-concept fallback, not a sum, so it must run AFTER _derive_bank_revenue:
+# a few bank filers (KeyCorp, Regions) also carry a small OperatingLeaseLeaseIncome
+# tag for an equipment-leasing subsidiary -- nowhere near their total revenue
+# -- but for those filers _derive_bank_revenue already fills Revenue first, so
+# this fallback is a no-op for them. Verified exact: Equity Residential FY2024
+# $2,980,108,000 == public reported total revenue; Invitation Homes FY2020
+# $1,822,828,000 == public reported total revenue.
+_REIT_REVENUE_CONCEPTS = {"us_gaap": ["OperatingLeaseLeaseIncome",
+                                       "OperatingLeasesIncomeStatementLeaseRevenue"]}
+
+
+def _derive_reit_revenue(r: dict, ctx: DerivationContext) -> None:
+    if pd.notna(r["Revenue"]):
+        return
+    for concept in _REIT_REVENUE_CONCEPTS.get(ctx.taxonomy or "", []):
+        v = ctx.native(concept)
+        if pd.notna(v):
+            r["Revenue"] = float(v)
+            return
+
+
 # Rules run top-to-bottom; order matters (sums before GrossProfit before
-# OperatingIncome, since later arithmetic may consume summed fields).
+# OperatingIncome, since later arithmetic may consume summed fields; bank
+# revenue before REIT revenue, since a bank match must win over a same-filer
+# equipment-leasing subsidiary tag; total-liabilities before the equity
+# balance-sheet identity, which consumes it).
 DERIVATIONS = [
     _derive_short_term_debt,
     _derive_capex,
     _derive_total_liabilities,
+    _derive_equity_from_balance_sheet,
+    _derive_bank_revenue,
+    _derive_reit_revenue,
     _derive_gross_profit,
     _derive_operating_expenses,   # strip COGS from a total-costs concept first
     _derive_operating_income,
     _derive_pretax_income,
+    _derive_net_income,
 ]
 
 
@@ -393,6 +498,13 @@ def map_facts_to_canonical(facts: pd.DataFrame) -> pd.DataFrame:
             for f in CANONICAL_FIELDS:
                 if pd.notna(resolved[f]):
                     merged[f] = resolved[f]
+
+        missing_core = [f for f in _CORE_FIELDS if pd.isna(merged.get(f))]
+        if missing_core:
+            warnings.warn(
+                f"canonical row {key}: missing core field(s) {missing_core}",
+                UserWarning,
+            )
 
         latest_fg = filings[-1][2]
         latest_date = filings[-1][0]
