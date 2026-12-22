@@ -172,6 +172,43 @@ known (for example, "leasehold improvements" matches the loan and lease rule).
 **Limits:** a matching sum proves the lines are complete, not that each category is right. About 10% of lines look netted
 (for example purchases less sales) and cannot be split from the statement alone. Put them in a "net" bucket.
 
+### Same method on the other statements
+
+Tested on 4,208 10-K filings from 2026q1. Each key total is compared with the lines
+above it in the company's own layout, collapsing subtotals on the way.
+
+| Check | Filings tested | Adds up |
+|---|---|---|
+| Investing cash flow | 3,668 | 98.0% |
+| Financing cash flow | 4,008 | 96.1% |
+| Operating cash flow | 4,059 | 93.4% |
+| `CostsAndExpenses` | 916 | 95.3% |
+| `OperatingExpenses` | 1,722 | 95.1% |
+| Income statement down to operating income | 3,018 | 95.3% |
+| Income statement down to pretax income | 3,062 | 89.2% |
+| Income statement down to net income | 3,998 | 86.5% |
+| Assets | 4,114 | 92.7% |
+| Liabilities plus equity | 4,114 | 90.4% |
+
+- "Adds up" includes rounding differences of up to two reporting units.
+- 73% of filings pass every check that applies to them.
+- Control: with deliberately wrong totals, at most 0.4% pass any check.
+- **Keep lines reported only by class or segment.** Dropping every row with `segments`
+  loses lines such as Class A common stock. Restoring them (one-axis rows, summed,
+  share class first) raised liabilities plus equity from 69.5% to 90.4%.
+- Costs are shown positive, so the income checks infer signs, allowing at most two
+  lines to go against the expected direction.
+- Adding up shows no line is missing. It does not show that a line has the right category.
+
+**Debt needs notes.** Before segment lines were restored, 2,819 of 4,202 balance sheets
+showed a debt line by keyword search (549 distinct tags, median two lines). Another 502
+filings had debt cash flows but no such line. Some of those repaid all debt; others may
+include it in another line. The statement rarely shows maturities, rates or covenants.
+
+**Cost detail varies.** Share of income statements with a matching line: cost of sales
+50%, depreciation or amortization 43% (91% in the cash flow statement), research and
+development 35%, combined SG&A 32%. These are tag-name matches, not checked by hand.
+
 ## 6. Where a fact's definition can be found
 
 | Source | What it tells us | In our local data |
