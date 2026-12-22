@@ -2,7 +2,7 @@
 
 Uses a small recorded joined-data fixture so the test needs no secfsdstools
 data on disk and runs in CI. A separate @pytest.mark.live test exercises the
-real collector against small_data/.
+real collector against the local secfsdstools cache.
 """
 from pathlib import Path
 
@@ -106,9 +106,9 @@ def test_fixture_parquet_round_trips():
 
 
 @pytest.mark.live
-def test_us_adapter_live_against_small_data():
+def test_us_adapter_live_against_local_cache():
     from src.globalfs.adapters.us import USAdapter
-    facts = USAdapter().extract_facts_for_cik(320193)  # Apple, uses small_data/
+    facts = USAdapter().extract_facts_for_cik(320193)  # Apple, uses the local SEC cache
     validate_fact_frame(facts)
     assert len(facts) > 0
 
@@ -116,7 +116,7 @@ def test_us_adapter_live_against_small_data():
 @pytest.mark.live
 def test_us_golden_apple_fy2022_2024_against_local_cache():
     """Golden: Apple 10-K consolidated totals from the local secfsdstools cache
-    (small_data/). Deselected by default (needs the cache); locks the real
+    (~/.secfsdstools.cfg). Deselected by default (needs the cache); locks the real
     FY2022-2024 figures that the segment/qtrs leak used to corrupt — before the
     fix FY2022 Equity resolved to a -3.068B equity component and FY2023/2024
     Revenue to product segments, and only 2/15 US rows balanced.

@@ -9,11 +9,10 @@ stock_data/
 ├── docs/                  # Project documentation (you are here)
 ├── knowledge/             # Reference CSV/PDF data for lookups
 ├── notebooks/             # Tutorial and analysis Jupyter notebooks
-├── small_data/            # Sample SEC dataset for cloud/quick dev
 ├── src/                   # Custom Python modules
 ├── tests/                 # Unit tests
-├── .secfsdtools.cfg       # secfsdstools config (points to ./small_data/)
-├── .gitattributes         # Git LFS tracking for .parquet and .db files
+├── .gitattributes         # Git LFS tracking for .parquet files
+├── pytest.ini             # pytest config (skips `live` tests by default)
 ├── environment.yml        # Conda environment (Python 3.11)
 ├── setup.py               # Package setup
 └── README.md              # Quick-start instructions
@@ -25,13 +24,16 @@ stock_data/
 |------|---------|
 | `__init__.py` | Package marker |
 | `sector_utils.py` | Map between CIK, SIC codes, and industry classifications. Functions: `get_sector_ciks()`, `get_cik_sector()`, `get_sector_name()`, `get_company_info()`, `list_available_sectors()` |
-| `00_update_data.py` | Download/update SEC FSD data via secfsdstools |
+| `prudence_score.py` | Financing prudence score library (CLI: `python -m src.globalfs prudence`) |
+| `globalfs/` | Multi-market canonical financials pipeline; CLI `python -m src.globalfs` (`cli.py`), adapters per market in `adapters/` |
 
 ## `knowledge/` -- Reference Data
 
 | File | Rows | Description |
 |------|------|-------------|
 | `companies_info.csv` | ~9,700 | Company master: CIK, ticker, title, SIC code |
+| `global_companies.csv` | ~500 | globalfs entity registry (`global_id`, market, local_id, name, ticker, sector) |
+| `prices.parquet` | -- | globalfs latest-close price cache |
 | `sic_industry_code.csv` | ~445 | SIC code reference: code, office, industry title |
 | `sic_latest_per_company.csv` | ~16,100 | Latest SIC code assigned to each company |
 | `fact names.csv` | ~500 | Financial fact/tag definitions |
@@ -63,33 +65,15 @@ Numbered notebooks follow a progressive learning path:
 | -- | `sector_comp.ipynb` | Sector comparison analysis |
 | -- | `analyze.ipynb` | General-purpose analysis |
 
-## `small_data/` -- Sample Dataset
+## SEC data cache
 
-A lightweight subset (14 quarters, Q1 2022 -- Q2 2025) stored with Git LFS so cloud environments work without downloading the full ~1.8 GB dataset.
-
-```
-small_data/
-├── parquet/quarter/
-│   ├── 2022q1.zip/  {num.txt.parquet, pre.txt.parquet, sub.txt.parquet}
-│   ├── ...
-│   └── 2025q2.zip/
-└── db/
-    └── secfsdstools.db   (SQLite index)
-```
-
-Each quarter zip contains three Parquet files:
-
-| File | Content |
-|------|---------|
-| `sub.txt.parquet` | Submission metadata (company, form type, dates) |
-| `pre.txt.parquet` | Presentation: which tags appear in which statement and in what order |
-| `num.txt.parquet` | Numerical values for each tag |
+secfsdstools reads `~/.secfsdstools.cfg` (default data dir `~/secfsdstools/data`: per-quarter `sub/pre/num` parquet + SQLite index). Refresh with `python -m src.globalfs update`. On Windows, scripts that load SEC data need an `if __name__ == "__main__":` guard (multiprocessing).
 
 ## `tests/`
 
 ```
-tests/unit_tests/
-└── test_sector_utils.py   # Tests for src/sector_utils.py
+tests/unit_tests/   # pytest suite: python -m pytest tests/unit_tests -q
+tests/fixtures/     # small recorded fixtures (plain git blobs, not LFS)
 ```
 
 ## Tech Stack
@@ -102,5 +86,5 @@ tests/unit_tests/
 | Columnar storage | `pyarrow >= 16` (Parquet) |
 | Database | SQLite (index/cache) |
 | Env management | Conda (`environment.yml`) |
-| Large files | Git LFS (`.parquet`, `.db`) |
+| Large files | Git LFS (`.parquet`) |
 | Notebooks | Jupyter |

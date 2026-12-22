@@ -1,6 +1,5 @@
 # Git LFS tracking for large data files
 *.parquet filter=lfs diff=lfs merge=lfs -text
-*.db filter=lfs diff=lfs merge=lfs -text
 
 # Small recorded test fixtures stay plain git blobs (no LFS) so CI without
 # git-lfs can read them.

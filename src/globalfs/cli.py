@@ -1,18 +1,22 @@
 """globalfs command-line interface.
 
-    python -m src.globalfs ingest <market> --years 2021-2025 [--universe NAME]
+    python -m src.globalfs ingest <market> --years 2021-2025 [--universe NAME] [--cik CIK[,CIK...]]
     python -m src.globalfs map
     python -m src.globalfs coverage
     python -m src.globalfs screen '<filter DSL JSON>' [--currency CCY] [--period-type PT] [--max-cat N]
     python -m src.globalfs screen --archetype {fast_growers,stalwarts,cyclicals} [--market MKT] [--out PATH]
     python -m src.globalfs prices [--market MKT] [--universe NAME] [--out PATH]
     python -m src.globalfs retry <market>
+    python -m src.globalfs update
+    python -m src.globalfs prudence (--sic SIC[,SIC...] | --cik CIK[,CIK...]) [--start D] [--end D]
 
 The CLI stays thin: ingest orchestrates one market's fetch/extract loop honoring
 the ingest state (resume/skip/quarantine) and daily budget; map/coverage delegate
 to pipeline; prices fetches yfinance latest-close into knowledge/prices.parquet
 (the only network-touching read path — query/screen only ever read that cache);
-retry requeues non-quarantined failures for the next ingest. `screen` is one
+retry requeues non-quarantined failures for the next ingest. update refreshes the
+local secfsdstools SEC cache (configured by ~/.secfsdstools.cfg); prudence prints
+the financing prudence scorecard from src/prudence_score.py. `screen` is one
 verb over two backends: a bare filter-DSL argument goes to query.screen (the
 generic threshold filter), `--archetype` goes to screening.py's Peter Lynch
 fast_growers/stalwarts/cyclicals screens over Lynch-style computed metrics.
@@ -27,7 +31,15 @@ def _parse_years(s: str) -> tuple[int, int]:
     return int(a), int(b)
 
 
-def _ingest(market: str, years: tuple[int, int], universe: str | None) -> None:
+def _parse_int_list(s: str | None) -> list[int] | None:
+    """'320193, 789019' -> [320193, 789019]; None/blank -> None."""
+    if not s or not s.strip():
+        return None
+    return [int(x) for x in s.split(",") if x.strip()]
+
+
+def _ingest(market: str, years: tuple[int, int], universe: str | None,
+            ciks: list[int] | None = None) -> None:
     """Orchestrate one market's ingest: list_filings -> (skip via state) ->
     fetch -> extract_facts -> append facts/<market>/<year>.parquet, recording
     every attempted key's outcome (ok/empty/failed) and honoring the daily
@@ -38,8 +50,10 @@ def _ingest(market: str, years: tuple[int, int], universe: str | None) -> None:
     from src.globalfs.state import IngestState, BudgetExhausted
 
     if market == "us":
-        _ingest_us(years)
+        _ingest_us(years, ciks)
         return
+    if ciks:
+        raise SystemExit(f"--cik applies to `ingest us` only (got market {market!r})")
 
     # ONE IngestState instance per run, shared with the adapter (KR consumes its
     # daily budget through it) so state.save() below persists BOTH the outcome
@@ -80,8 +94,12 @@ def _ingest(market: str, years: tuple[int, int], universe: str | None) -> None:
             state.save()
 
 
-def _ingest_us(years: tuple[int, int]) -> None:
+def _ingest_us(years: tuple[int, int], ciks: list[int] | None = None) -> None:
     """US bridge: no network. Read the local secfsdstools cache per registry CIK.
+
+    `ciks` restricts the run to those CIKs; any not yet in the registry get a
+    row built from knowledge/companies_info.csv and appended first (unknown to
+    both -> ValueError).
 
     Parity with the KR/JP/EU loop (per-CIK isolation + IngestState resume): one
     CIK raising in extract_facts_for_cik must NOT abort the whole run, and an
@@ -91,8 +109,14 @@ def _ingest_us(years: tuple[int, int]) -> None:
     from src.globalfs.state import IngestState
     from src.globalfs import registry
 
+    if ciks:
+        for gid in registry.ensure_us_entities(ciks):
+            print(f"[us] added {gid} to the registry from companies_info.csv")
     reg = registry.load_registry()
     us = reg[reg["market"] == "us"]
+    if ciks:
+        wanted = {str(int(c)) for c in ciks}
+        us = us[us["local_id"].astype(str).isin(wanted)]
     ad = USAdapter()
     state = IngestState("us")
     for local_id in us["local_id"]:
@@ -203,6 +227,37 @@ def _print_archetype_summary(archetype: str, out) -> None:
     print(out[cols].to_string(index=False))
 
 
+_PRUDENCE_RENAME = {
+    "ticker": "Ticker", "title": "Company", "cik": "CIK",
+    "s_liquidity": "Liquidity", "s_equity": "Equity", "s_ocf": "OCF",
+    "s_payout": "Payout", "s_delev": "Delev.", "composite": "COMPOSITE",
+}
+
+
+def _prudence(sic: list[int] | None, ciks: list[int] | None,
+              start: str, end: str) -> None:
+    """Score SIC sectors or CIKs with src/prudence_score.py and print the
+    scorecard (reads the local secfsdstools cache)."""
+    from src.prudence_score import compute_prudence_scores, score_by_sic
+
+    if sic:
+        print(f"Scoring SIC sectors: {sic}  ({start} to {end})")
+        scores = score_by_sic(sic, start_date=start, end_date=end)
+    else:
+        print(f"Scoring CIKs: {ciks}  ({start} to {end})")
+        scores = compute_prudence_scores(ciks, start_date=start, end_date=end)
+    if scores.empty:
+        print("No scores computed (no data found for given companies/dates).")
+        return
+    cols = [c for c in _PRUDENCE_RENAME if c in scores.columns]
+    out = scores[cols].rename(columns=_PRUDENCE_RENAME)
+    bar = "=" * 80
+    print(f"\n{bar}\nFINANCING PRUDENCE SCORECARD\n{bar}")
+    print(out.to_string(index=False, float_format="{:.1f}".format))
+    print(bar)
+    print(f"Companies scored: {len(scores)}")
+
+
 def main(argv: list[str] | None = None) -> None:
     import argparse
     import sys
@@ -217,6 +272,9 @@ def main(argv: list[str] | None = None) -> None:
     pi.add_argument("market")
     pi.add_argument("--years", required=True)
     pi.add_argument("--universe", default=None)
+    pi.add_argument("--cik", default=None,
+                    help="us only: comma list of CIKs to ingest instead of the whole "
+                         "registry (missing CIKs are added from companies_info.csv)")
 
     sub.add_parser("map")
     sub.add_parser("coverage")
@@ -264,11 +322,23 @@ def main(argv: list[str] | None = None) -> None:
                     help="also reopen terminal 'empty' records (use after "
                          "ingesting a year before all filings had landed)")
 
+    sub.add_parser("update", help="download/refresh the local secfsdstools SEC "
+                                  "cache (location from ~/.secfsdstools.cfg)")
+
+    ppr = sub.add_parser("prudence", help="financing prudence scorecard")
+    ppr.add_argument("--sic", default=None, help="comma list of SIC codes")
+    ppr.add_argument("--cik", default=None, help="comma list of CIKs")
+    ppr.add_argument("--start", default="2024-01-01",
+                     help="report-date window start (default 2024-01-01)")
+    ppr.add_argument("--end", default="2025-12-31",
+                     help="report-date window end (default 2025-12-31)")
+
     args = p.parse_args(argv)
     if args.cmd == "ingest":
         if args.market not in _MARKETS:
             p.error(f"unknown market {args.market!r}; choose from {sorted(_MARKETS)}")
-        _ingest(args.market, _parse_years(args.years), args.universe)
+        _ingest(args.market, _parse_years(args.years), args.universe,
+                _parse_int_list(args.cik))
     elif args.cmd == "map":
         pipeline.map_all()
         print("wrote canonical/all.parquet")
@@ -325,3 +395,11 @@ def main(argv: list[str] | None = None) -> None:
         print(f"requeued {n} retriable failure(s){extra} for {args.market}; "
               f"re-run `ingest {args.market}` to replay "
               f"({len(st.quarantined_keys())} quarantined keys untouched)")
+    elif args.cmd == "update":
+        from secfsdstools.update import update
+        update()   # downloads SEC FSD zips, builds parquet + SQLite index
+    elif args.cmd == "prudence":
+        sic, ciks = _parse_int_list(args.sic), _parse_int_list(args.cik)
+        if not sic and not ciks:
+            p.error("prudence requires --sic or --cik")
+        _prudence(sic, ciks, args.start, args.end)

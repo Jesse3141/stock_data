@@ -305,3 +305,93 @@ def test_ingest_budget_exhausted_never_recorded_as_failed(tmp_path, monkeypatch)
     jp = IngestState("jp")
     assert jp.outcome_counts().get("failed") == 1       # genuine error -> failed
     assert not jp.should_skip("e1:2023:FY:True")        # 1 < QUARANTINE_AFTER
+
+
+def test_ingest_us_cik_restricts_and_adds_missing_registry_row(tmp_path, monkeypatch):
+    # --cik narrows the US loop to the given CIKs; a CIK absent from the
+    # registry gets its row built from companies_info.csv and appended.
+    monkeypatch.setattr("src.globalfs.storage.DATA_ROOT", tmp_path)
+    from src.globalfs import cli, registry
+    from src.globalfs.adapters import us as us_mod
+
+    reg_path = tmp_path / "global_companies.csv"
+    pd.DataFrame([{"global_id": "us:1", "market": "us", "local_id": "1",
+                   "name": "A", "ticker": "AA", "sector_code": "3571",
+                   "sector_scheme": "SIC"},
+                  {"global_id": "us:2", "market": "us", "local_id": "2",
+                   "name": "B", "ticker": "BB", "sector_code": "3571",
+                   "sector_scheme": "SIC"}]).to_csv(reg_path, index=False)
+    info_path = tmp_path / "companies_info.csv"
+    pd.DataFrame([{"cik_str": "9", "ticker": "NEWC", "title": "New Co",
+                   "industry": "7372"}]).to_csv(info_path, index=False)
+    monkeypatch.setattr(registry, "DEFAULT_PATH", reg_path)
+    monkeypatch.setattr(registry, "COMPANIES_INFO_PATH", info_path)
+
+    calls = []
+
+    def fake_extract(self, cik):
+        calls.append(cik)
+        return pd.DataFrame([dict(
+            entity_id=str(cik), fiscal_year=2023, period_type="FY",
+            consolidated=True, stmt="IS", concept="Revenue", value=1.0,
+            source_filing_id=f"us:{cik}")])
+
+    monkeypatch.setattr(us_mod.USAdapter, "extract_facts_for_cik", fake_extract)
+
+    cli.main(["ingest", "us", "--years", "2023-2023", "--cik", "2,9"])
+    assert calls == [2, 9]                     # CIK 1 skipped
+    reg = pd.read_csv(reg_path, dtype=str)
+    new = reg[reg["global_id"] == "us:9"].iloc[0].to_dict()
+    assert new == {"global_id": "us:9", "market": "us", "local_id": "9",
+                   "name": "New Co", "ticker": "NEWC", "sector_code": "7372",
+                   "sector_scheme": "SIC"}
+    assert len(reg) == 3
+
+
+def test_ingest_us_unknown_cik_raises(tmp_path, monkeypatch):
+    from src.globalfs import registry
+    reg_path = tmp_path / "global_companies.csv"
+    pd.DataFrame(columns=registry.REGISTRY_COLUMNS).to_csv(reg_path, index=False)
+    info_path = tmp_path / "companies_info.csv"
+    pd.DataFrame(columns=["cik_str", "ticker", "title", "industry"]).to_csv(
+        info_path, index=False)
+    with pytest.raises(ValueError, match="424242"):
+        registry.ensure_us_entities([424242], path=reg_path, info_path=info_path)
+
+
+def test_ingest_cik_rejected_for_non_us_market():
+    from src.globalfs import cli
+    with pytest.raises(SystemExit, match="ingest us"):
+        cli._ingest("kr", (2023, 2023), None, ciks=[1])
+
+
+def test_cli_prudence_parses_flags(monkeypatch, capsys):
+    import src.prudence_score as ps
+    captured = {}
+
+    def fake_compute(ciks, start_date, end_date):
+        captured.update(ciks=ciks, start=start_date, end=end_date)
+        return pd.DataFrame([{"ticker": "AAPL", "cik": 320193, "composite": 71.25}])
+
+    monkeypatch.setattr(ps, "compute_prudence_scores", fake_compute)
+    from src.globalfs.cli import main
+    main(["prudence", "--cik", "320193, 789019", "--start", "2023-01-01"])
+    assert captured == {"ciks": [320193, 789019], "start": "2023-01-01",
+                        "end": "2025-12-31"}
+    out = capsys.readouterr().out
+    assert "FINANCING PRUDENCE SCORECARD" in out and "COMPOSITE" in out
+
+
+def test_cli_prudence_requires_sic_or_cik():
+    from src.globalfs.cli import main
+    with pytest.raises(SystemExit):
+        main(["prudence"])
+
+
+def test_cli_update_calls_secfsdstools(monkeypatch):
+    import secfsdstools.update as upd
+    called = []
+    monkeypatch.setattr(upd, "update", lambda: called.append(True))
+    from src.globalfs.cli import main
+    main(["update"])
+    assert called == [True]

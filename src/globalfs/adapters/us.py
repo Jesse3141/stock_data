@@ -1,6 +1,6 @@
 """US bridge adapter: secfsdstools joined pre-standardizer data -> FactFrame.
 
-No download: reads the local secfsdstools cache (small_data/ in this repo) via
+No download: reads the local secfsdstools cache (~/.secfsdstools.cfg) via
 the same collector chain as src/prudence_score.py, but stops BEFORE .present()
 so we keep raw joined native tags (us-gaap OR ifrs -- see _concept_and_standard).
 US emits FY only (10-K/20-F/40-F); 10-Q interim stays in the existing

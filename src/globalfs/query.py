@@ -36,13 +36,24 @@ def _load() -> pd.DataFrame:
     return storage.read_parquet(path)
 
 
+def _ticker_to_entity_id(token, market: str) -> str | None:
+    """Registry ticker -> entity_id (local_id); None when unresolvable."""
+    from src.globalfs import registry
+    try:
+        return registry.resolve_ticker(token, market)
+    except FileNotFoundError:
+        return None
+
+
 def get_financials(company: str, market: str, years=None, *,
                    currency: str | None = None, rates_path=None) -> pd.DataFrame:
-    """Canonical rows for one entity (match on entity_id OR name substring).
+    """Canonical rows for one entity (match on entity_id, ticker OR name substring).
 
-    An exact entity_id match wins outright; otherwise the name substring must
+    An exact entity_id match wins outright; next an exact registry ticker
+    (case-insensitive, e.g. 'AAPL'); otherwise the name substring must
     resolve to exactly one entity — an ambiguous match raises with the list of
-    candidates rather than silently concatenating mixed companies.
+    candidates rather than silently concatenating mixed companies. A token that
+    matches nothing raises ValueError instead of returning zero rows.
 
     `currency` (optional) converts the as-reported NATIVE monetary fields to a
     common report currency via to_currency() before returning; None leaves the
@@ -53,10 +64,21 @@ def get_financials(company: str, market: str, years=None, *,
     df = _load()
     df = df[df["market"] == market]
     exact = df[df["entity_id"].astype(str) == str(company)]
+    ticker_id = None if not exact.empty else _ticker_to_entity_id(company, market)
     if not exact.empty:
         df = exact
+    elif ticker_id is not None:
+        df = df[df["entity_id"].astype(str) == ticker_id]
+        if df.empty:
+            raise ValueError(
+                f"ticker {company!r} resolves to {market}:{ticker_id} but it has no "
+                f"canonical rows — run `ingest {market}` and `map` for it first")
     else:
         df = df[df["entity_name"].str.contains(str(company), case=False, na=False)]
+        if df.empty:
+            raise ValueError(
+                f"company {company!r} matches no entity_id, registry ticker or "
+                f"entity name in market {market!r}")
         matches = sorted({(str(i), str(n))
                           for i, n in zip(df["entity_id"], df["entity_name"])})
         if len(matches) > 1:

@@ -35,8 +35,10 @@ us_gaap,Liabilities,TotalLiabilities,1,1
 us_gaap,LiabilitiesCurrent,CurrentLiabilities,1,1
 us_gaap,LongTermDebtNoncurrent,LongTermDebt,1,1
 us_gaap,LongTermDebt,LongTermDebt,2,1
+us_gaap,ConvertibleDebtNoncurrent,LongTermDebt,3,1
 us_gaap,LongTermDebtCurrent,ShortTermDebt,1,1
 us_gaap,ShortTermBorrowings,ShortTermDebt,2,1
+us_gaap,ConvertibleDebtCurrent,ShortTermDebt,3,1
 us_gaap,StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest,Equity,1,1
 us_gaap,StockholdersEquity,Equity,2,1
 us_gaap,StockholdersEquity,EquityAttributableToParent,1,1

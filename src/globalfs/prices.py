@@ -11,7 +11,7 @@ Design (fixed by the user):
   * Scope: latest close ONLY — one current price per entity. No history.
   * Offline model: `fetch` is an explicit CLI step that WRITES the cache; the
     query/screening path only ever READS the cache and NEVER touches the
-    network (mirrors the repo's small_data cloud-dev pattern).
+    network (same as the local SEC cache).
 
 yfinance symbol construction is market-specific. The registry ticker is a bare
 local symbol per market, so we bolt on the exchange suffix here:

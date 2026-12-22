@@ -5,9 +5,6 @@ __pycache__/
 .ipynb_checkpoints/
 .venv/
 
-# SEC data download cache (empty directory for cloud dev)
-small_data/dld/
-
 # Build artifacts
 *.egg-info/
 build/
@@ -18,3 +15,11 @@ data/
 
 # OpenDartReader writes its corp-code cache to CWD
 docs_cache/
+
+# Local tool / IDE state
+.idea/
+.jupyter/
+.jupyter_ystore.db
+.tokensave/
+.codex/
+.mcp.json

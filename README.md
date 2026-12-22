@@ -1,50 +1,46 @@
-```markdown
+# edgar_api
 
-# secfsdstools E2E scaffold (free, public SEC FSD)
-https://github.com/HansjoergW/sec-fincancial-statement-data-set
+SEC Financial Statement Data Sets (via [secfsdstools](https://github.com/HansjoergW/sec-fincancial-statement-data-set)) plus `globalfs`, a multi-market (US/KR/JP/EU) canonical financials pipeline. No paid APIs.
 
-data saved to C:\Users\Jesse\secfsdstools\data\[parquet\quarte
-
-Caches SEC Financial Statement Data Sets under `~/secfsdstools` (parquet + SQLite). No paid APIs.
-
-## Quick start
-
-### Cloud Dev Setup (GitHub Codespaces, etc.)
-
-This repo includes a small subset of SEC data (`small_data/`) for quick development without downloading the full dataset.
-
-**Prerequisites:**
-```bash
-# Install Git LFS before cloning
-git lfs install
-```
-
-**Clone and setup:**
-```bash
-git clone <repo-url>
-cd edgar_api
-git lfs pull              # Download LFS-tracked data files (~1.8GB)
-conda env create -f environment.yml
-conda activate secfsd
-```
-
-The repo includes a `.secfsdtools.cfg` that points to `./small_data/` instead of `~/secfsdstools/`. Data is ready to use immediately - no `make update` needed!
-
-**Available data:** 2022Q1-2025Q2 (14 quarters) for testing and development.
-
-### Local Setup (Full Dataset)
+## Setup
 
 ```bash
 conda env create -f environment.yml
 conda activate secfsd
-make update              # ~2–4+ GB on first run
-make index               # demo index search & filings
-CIK=320193 make single   # Apple 2022 10-K by ADSH (example inside)
-CIK=320193 make company  # all Apple 10-K raw joins
-CIK=320193 make present  # BS/IS/CF (current & previous period)
-CIK=320193 make standard # standardized comparable BS/IS/CF
+python -m src.globalfs update     # download/refresh the SEC cache (~2-4 GB first run)
 ```
 
+SEC data lives where `~/.secfsdstools.cfg` points (default `~/secfsdstools/data`: parquet + SQLite index). globalfs outputs go to `data/globalfs/` (git-ignored).
+
+## CLI (`python -m src.globalfs <cmd>`)
+
+| Command | What it does |
+|---|---|
+| `ingest <us\|kr\|jp\|eu> --years 2021-2025 [--universe NAME] [--cik CIK,...]` | Extract facts into `data/globalfs/facts/`. `--cik` (us only) limits the run; unknown CIKs are added to `knowledge/global_companies.csv` from `companies_info.csv`. KR/JP need `DART_API_KEY` / `EDINET_API_KEY`. |
+| `map` | Facts -> `canonical/all.parquet` |
+| `coverage` | Per-market coverage + ingest state |
+| `screen '<json DSL>'` or `screen --archetype fast_growers` | Threshold screen or Peter Lynch archetype screen |
+| `financials <entity_id\|ticker\|name> <market> [--years A-B] [--currency CCY]` | One company's canonical rows |
+| `prices [--market MKT]` | Refresh `knowledge/prices.parquet` (yfinance) |
+| `update` | Refresh the secfsdstools SEC cache |
+| `prudence --sic 3711` / `--cik 320193,789019 [--start D --end D]` | Financing prudence scorecard |
+| `retry <market> [--reset-empty]` | Requeue retriable ingest failures |
+
+Example, one new US company end to end:
+
+```bash
+python -m src.globalfs ingest us --years 2021-2025 --cik 1334036
+python -m src.globalfs map
+python -m src.globalfs financials CROX us
+```
+
+**Windows:** secfsdstools uses multiprocessing, so any script that loads SEC data must run as a file under `if __name__ == "__main__":` (never piped via stdin).
+
+## Tests
+
+```bash
+python -m pytest tests/unit_tests -q     # live API tests are skipped; run with -m live
+```
 
 ## how to use: see notebook 3
 

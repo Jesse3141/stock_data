@@ -385,3 +385,37 @@ def test_to_currency_skips_rows_with_missing_currency(tmp_path):
     assert out["currency"].iloc[0] == "EUR"
     assert out["TotalAssets"].iloc[1] == pytest.approx(5.0e9)  # untouched
     assert pd.isna(out["currency"].iloc[1])                    # not stamped EUR
+
+
+def _registry(tmp_path, monkeypatch):
+    from src.globalfs import registry
+    path = tmp_path / "global_companies.csv"
+    pd.DataFrame([{"global_id": "us:320193", "market": "us", "local_id": "320193",
+                   "name": "APPLE INC", "ticker": "AAPL", "sector_code": "3571",
+                   "sector_scheme": "SIC"},
+                  {"global_id": "us:999", "market": "us", "local_id": "999",
+                   "name": "NOT MAPPED", "ticker": "NOPE", "sector_code": "",
+                   "sector_scheme": "SIC"}]).to_csv(path, index=False)
+    monkeypatch.setattr(registry, "DEFAULT_PATH", path)
+
+
+def test_get_financials_resolves_ticker_via_registry(tmp_path, monkeypatch):
+    _canon(tmp_path, monkeypatch)
+    _registry(tmp_path, monkeypatch)
+    out = query.get_financials(company="aapl", market="us")
+    assert len(out) == 1
+    assert out.iloc[0]["entity_id"] == "320193"
+
+
+def test_get_financials_unknown_ticker_raises(tmp_path, monkeypatch):
+    _canon(tmp_path, monkeypatch)
+    _registry(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="matches no entity_id"):
+        query.get_financials(company="ZZZZ", market="us")
+
+
+def test_get_financials_ticker_without_canonical_rows_raises(tmp_path, monkeypatch):
+    _canon(tmp_path, monkeypatch)
+    _registry(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="us:999"):
+        query.get_financials(company="NOPE", market="us")

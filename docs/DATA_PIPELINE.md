@@ -20,7 +20,7 @@ from secfsdstools.update import update
 update()  # downloads new quarterly data, builds index
 ```
 
-Or use the small_data/ sample (already included via Git LFS, configured in `.secfsdtools.cfg`).
+From the command line: `python -m src.globalfs update`. Data is stored where `~/.secfsdstools.cfg` points (default `~/secfsdstools/data`).
 
 ## Step 2: Collect Data with a Collector
 
