@@ -178,4 +178,5 @@ high_quality = result_df[result_df.AssetsLiaEquCheck_cat <= 5]  # <5% error
 - `docs/PROJECT_STRUCTURE.md` - Directory layout and file descriptions
 - `docs/DATA_PIPELINE.md` - Detailed data flow explanation
 - `docs/HOWTO_CASH_AND_ASSETS.md` - Guide for specific analyses
+- `docs/XBRL_MAPPING_FINDINGS.md` - Which facts are common and stable, known mapping problems, and what other open-source projects offer
 - `notebooks/` - 21 tutorial notebooks covering collectors, filters, standardizers, bulk loading, segments, and automation
