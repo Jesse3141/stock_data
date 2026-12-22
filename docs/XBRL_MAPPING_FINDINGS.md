@@ -3,7 +3,7 @@
 What we learned about how consistently companies report financial facts, and what other open-source projects offer.
 Written 2026-12-22. Known library gaps are logged separately in `SECFSD_GAPS.md`.
 
-**Data measured:** 2,935 US annual filings from 499 companies, almost all fiscal 2019-2024, in our canonical store.
+**Data measured (unless a section says otherwise):** 2,935 US annual filings from 499 companies, almost all fiscal 2019-2024, in our canonical store.
 Smaller companies may look different.
 
 **Evidence labels:** "Measured" means computed on our data. "Agent" means reported by a research agent and not re-checked.
@@ -137,7 +137,55 @@ We read these projects but never ran them.
 
 Test it by hiding known revenue values and measuring how many it recovers.
 
-## 5. Recommended order
+## 5. Breaking down a section: investing cash flow
+
+A fixed tag list does not work: 3,691 filings use 3,016 distinct tags between the operating and investing totals.
+Use the company's own statement layout instead.
+
+**Method:** take the lines between the operating and investing totals in `pre.txt` for the cash flow statement. Join values
+from `num.txt` (same period, four quarters, no segment). Flip the sign where `negating` is 1. Check that the lines sum to the reported total.
+
+**Test (measured, 2026q1 10-K filings):**
+
+- 4,262 filings, 3,691 testable. The other 571 were not diagnosed.
+- Lines sum exactly to the total in 3,508 (95%), within rounding in 27, and do not in 150. Six had no operating total first.
+- Median 4 lines per filing, maximum 27.
+- 42% of filings have at least one company-specific tag here; 15% of all lines are company-specific.
+  Keep these tags: `OfficialTagsOnlyRawFilter` removes them and breaks the sum.
+- The 20 most common standard tags cover 51% of lines, the top 100 cover 78%.
+
+**Categories, first draft:** keywords on tag names and labels, for the filings that summed. Correctness was not checked, and errors are
+known (for example, "leasehold improvements" matches the loan and lease rule).
+
+| Category | Share of investing cash movement, average filing |
+|---|---|
+| Property and equipment | 37.8% |
+| Securities and investments | 37.3% |
+| Loans and receivables | 8.0% |
+| Acquisitions | 7.3% |
+| Intangibles and software | 4.6% |
+| Divestitures | 2.0% |
+| Labelled "other" by the company | 0.5% |
+| Insurance policies | 0.3% |
+| Unclassified | 1.5% |
+
+**Limits:** a matching sum proves the lines are complete, not that each category is right. About 10% of lines look netted
+(for example purchases less sales) and cannot be split from the statement alone. Put them in a "net" bucket.
+
+## 6. Where a fact's definition can be found
+
+| Source | What it tells us | In our local data |
+|---|---|---|
+| `plabel` in `pre.txt` | The company's own line label | Yes |
+| Position and neighbouring lines | Which total it belongs to | Yes |
+| Tag documentation (SEC `tag.txt`, filing label file) | Definition, including for company-specific tags | No |
+| Calculation file in the filing | Which lines the company says add up to which total | No |
+| Accounting policy and detail notes (filing, or SEC Financial Statement and Notes data sets) | How the company defines and splits the item | No |
+
+The last three rows are from general knowledge of SEC filings, not tested here. A standard tag's documentation is the same for every company,
+so the notes are the only source that explains one company's own treatment.
+
+## 7. Recommended order
 
 1. Map the missing debt tags and stop treating unknown debt as zero.
 2. Fix the balance check and derive missing total liabilities.
